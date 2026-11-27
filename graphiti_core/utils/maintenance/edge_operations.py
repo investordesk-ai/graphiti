@@ -15,8 +15,9 @@ limitations under the License.
 """
 
 import logging
+import re
 
-from datetime import datetime
+from datetime import date, datetime
 from time import time
 
 from pydantic import BaseModel, Field, StrictInt, ValidationError, create_model
@@ -566,6 +567,11 @@ async def resolve_extracted_edges(
         deduplicated = [
             edge for edge in invalidation_result.edges if edge.uuid not in related_uuids
         ]
+        incoming = extracted_edges[position]
+        if (optimise_resolution and not related_edges and deduplicated
+                and _financial_attachments_are_independent(incoming, deduplicated)):
+            # a disjoint observation period settles these attachment candidates without a model decision
+            continue
         edge_invalidation_candidates[position] = deduplicated
 
     logger.debug(
@@ -1337,6 +1343,38 @@ def _edge_resolution_context(extracted_edge, related_edges, existing_edges) -> d
     } # context
 
     return context
+
+
+# match only source-backed observation links whose reported periods cannot overlap
+def _financial_attachments_are_independent(incoming: EntityEdge, candidates: list[EntityEdge]) -> bool:
+
+    incoming_key = incoming.attributes.get('financial_attachment_key')
+    if incoming.name not in ('REPORTED', 'MEASURES') or not isinstance(incoming_key, str):
+        return False
+    if re.fullmatch(r'[0-9a-f]{64}', incoming_key) is None:
+        return False
+
+    period = incoming.attributes.get('financial_attachment_period')
+    if not isinstance(period, list) or len(period) != 2:
+        return False
+    try:
+        start, end = map(date.fromisoformat, period)
+        if start > end:
+            return False
+        for candidate in candidates:
+            key = candidate.attributes.get('financial_attachment_key')
+            other_period = candidate.attributes.get('financial_attachment_period')
+            if (candidate.name != incoming.name or candidate.group_id != incoming.group_id
+                    or not isinstance(key, str) or re.fullmatch(r'[0-9a-f]{64}', key) is None
+                    or key == incoming_key or not isinstance(other_period, list) or len(other_period) != 2):
+                return False
+            other_start, other_end = map(date.fromisoformat, other_period)
+            if other_start > other_end or (start <= other_end and other_start <= end):
+                return False
+    except (TypeError, ValueError):
+        # malformed or older stored evidence remains on the semantic resolver path
+        return False
+    return True
 
 
 # check the same identity for early and ordinary duplicate resolution

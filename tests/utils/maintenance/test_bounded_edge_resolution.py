@@ -205,3 +205,57 @@ def test_neo4j_resolution_shares_exact_query_inputs(monkeypatch):
     embedder.create.assert_awaited_once_with(input_data = ['Revenue: EUR 12 million'])
     embedder.create_batch.assert_awaited_once_with([old.fact])
     ranker.rank.assert_awaited_once_with(new.fact, [old.fact])
+
+# only disjoint periods on fully typed supporting attachments can bypass the model
+def test_typed_financial_links_preserve_conflict_fallback(monkeypatch):
+
+    from graphiti_core.driver.driver import GraphProvider
+
+    now = datetime(2026, 1, 1, tzinfo = timezone.utc)
+    group = 'company'
+    episode = EpisodicNode(name = 'Report', group_id = group, valid_at = now, source = EpisodeType.text,
+                           content = 'Revenue of EUR 12 million', source_description = 'Report')
+    source, target, historical = [EntityNode(name = label, group_id = group)
+                                 for label in ('ACME', 'Revenue 2026', 'Revenue 2025')]
+    new = EntityEdge(group_id = group, name = 'REPORTED', source_node_uuid = source.uuid,
+                     target_node_uuid = target.uuid, fact = 'EUR 12 million in 2026', created_at = now,
+                     episodes = [episode.uuid],
+                     attributes = {'financial_attachment_key': 'a' * 64,
+                                   'financial_attachment_period': ['2026-01-01', '2026-12-31']})
+    old = new.model_copy(update = {'uuid': str(uuid4()), 'target_node_uuid': historical.uuid,
+                                   'fact': 'EUR 8 million in 2025', 'episodes': [str(uuid4())]})
+    model = AsyncMock(return_value = {'duplicate_facts': [], 'contradicted_existing_facts': [],
+                                      'contradicted_invalidation_candidates': []})
+    vector = [1.0, 0.0]
+    clients = SimpleNamespace(
+        driver = SimpleNamespace(provider = GraphProvider.NEO4J),
+        embedder = SimpleNamespace(create = AsyncMock(return_value = vector),
+                                   create_batch = AsyncMock(return_value = [vector])),
+        cross_encoder = SimpleNamespace(rank = AsyncMock()),
+        llm_client = SimpleNamespace(generate_response = model),
+    ) # clients
+
+    async def search(clients, fact, **options):
+        selected = [old] if options['search_filter'].edge_uuids is None else []
+        return SimpleNamespace(edges = selected)
+
+    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value = []))
+    monkeypatch.setattr(edge_operations, 'search', search)
+    for attrs, expected_model_calls in (
+        ({'financial_attachment_key': 'a' * 64, 'financial_attachment_period': ['2025-01-01', '2025-12-31']}, 1),
+        ({'financial_attachment_key': 'b' * 64, 'financial_attachment_period': ['2025-01-01', '2026-12-31']}, 1),
+        ({'financial_attachment_key': 'b' * 64, 'financial_attachment_period': ['2025-01-01', '2025-12-31']}, 0),
+        ({'financial_attachment_key': 'b' * 64, 'financial_attachment_period': ['2025-99-99', '2025-12-31']}, 1),
+        ({}, 1),
+    ):
+        old.attributes = attrs
+        model.reset_mock()
+        resolved, invalidated, created = asyncio.run(edge_operations.resolve_extracted_edges(
+            clients, [new], episode, [source, target, historical], {}, {}, preserve_existing_attributes = True,
+            timestamps_prepared = True,
+        )) # asyncio.run
+        assert invalidated == []
+        assert [edge.uuid for edge in resolved] == [new.uuid]
+        assert [edge.uuid for edge in created] == [new.uuid]
+        assert resolved[0].episodes == [episode.uuid]
+        assert model.await_count == expected_model_calls

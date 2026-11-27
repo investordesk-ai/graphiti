@@ -143,3 +143,71 @@ async def test_invalid_output_preserves_neo4j_and_replay_preserves_canonical_fac
         assert records[0]['count'] == 2
     finally:
         await graph.close()
+
+# compare durable facts and provenance for independent reporting periods against the original semantic resolver
+@pytest.mark.asyncio
+async def test_typed_observations_agree_with_serial_semantic_resolution(monkeypatch, sandbox_neo4j_driver):
+
+    driver = sandbox_neo4j_driver
+    model = Mock(spec=LLMClient)
+    model.generate_response = AsyncMock(return_value={
+        'duplicate_facts': [], 'contradicted_existing_facts': [], 'contradicted_invalidation_candidates': [],
+    }) # generate_response
+    embedder = Mock(spec=EmbedderClient)
+    embedder.create = AsyncMock(return_value=[1.0] + [0.0] * 1023)
+    embedder.create_batch = AsyncMock(side_effect=lambda texts: [[1.0] + [0.0] * 1023 for _ in texts])
+    reranker = Mock(spec=CrossEncoderClient)
+    reranker.rank = AsyncMock(side_effect=lambda query, passages: [(value, 1.0) for value in passages])
+    graph = Graphiti(graph_driver=driver, llm_client=model, embedder=embedder, cross_encoder=reranker)
+    monkeypatch.setattr(node_operations, '_semantic_candidate_search', AsyncMock(return_value=[[], []]))
+    snapshots = []
+
+    try:
+        await graph.build_indices_and_constraints()
+        for typed in (False, True):
+            group = f'financial_{uuid4().hex}'
+            company = EntityNode(name='Acme Ltd', group_id=group, summary='The reporting company')
+            episodes = []
+            model.generate_response.reset_mock()
+
+            for index, (year, value) in enumerate(((2025, 8), (2026, 12))):
+                date = datetime(year, 12, 31, tzinfo=timezone.utc)
+                observation = EntityNode(name=f'Revenue for {year}', group_id=group, summary='Annual revenue')
+                fact = f'Acme Ltd reported annual revenue of EUR {value} million for {year}.'
+                attributes = {}
+                if typed:
+                    attributes = {
+                        'financial_attachment_key': ('a' if index == 0 else 'b') * 64,
+                        'financial_attachment_period': [f'{year}-01-01', f'{year}-12-31'],
+                    } # attributes
+                edge = EntityEdge(
+                    name='REPORTED', group_id=group, fact=fact, created_at=date, valid_at=date,
+                    source_node_uuid=company.uuid, target_node_uuid=observation.uuid, attributes=attributes,
+                ) # EntityEdge
+                episode_uuid = str(uuid4())
+                episodes.append(episode_uuid)
+                await graph.add_episode(
+                    name=f'Report for {year}', episode_body=fact, source_description=f'{year}.pdf',
+                    reference_time=date, source=EpisodeType.text, group_id=group, uuid=episode_uuid,
+                    pre_extracted_nodes=[company, observation], pre_extracted_edges=[edge],
+                    timestamps_prepared=True, previous_episode_uuids=[],
+                ) # add_episode
+                await driver.execute_query('CALL db.awaitIndexes(10)')
+
+            calls = model.generate_response.await_count
+            assert calls == (0 if typed else 1)
+            rows, _, _ = await driver.execute_query(
+                'MATCH (c:Entity)-[r:RELATES_TO]->(o:Entity) WHERE r.group_id=$group '
+                'RETURN c.name AS company, o.name AS observation, r.fact AS fact, r.valid_at AS valid_at, '
+                'r.invalid_at AS invalid_at, r.episodes AS sources ORDER BY r.fact',
+                group=group,
+            ) # execute_query
+            assert len(rows) == 2
+            assert all(len(row['sources']) == 1 for row in rows)
+            snapshots.append([
+                (row['company'], row['observation'], row['fact'], row['valid_at'], row['invalid_at'],
+                 episodes.index(row['sources'][0])) for row in rows
+            ])
+        assert snapshots[0] == snapshots[1]
+    finally:
+        await graph.close()
