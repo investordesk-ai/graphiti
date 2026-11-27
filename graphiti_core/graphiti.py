@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 from inspect import isawaitable
 from datetime import datetime
 from time import time
@@ -84,6 +85,7 @@ from graphiti_core.tracer import Tracer, create_tracer
 from graphiti_core.utils.bulk_utils import (
     RawEpisode,
     add_nodes_and_edges_bulk,
+    add_nodes_and_edges_bulk_tx,
     dedupe_edges_bulk,
     dedupe_nodes_bulk,
     extract_nodes_and_edges_bulk,
@@ -1537,6 +1539,7 @@ class Graphiti:
         saga: str | SagaNode | None = None,
         saga_previous_episode_uuid: str | None = None,
         node_episode_index_map: dict[str, list[int]] | None = None,
+        *, persist: bool = True,
     ) -> tuple[list[EpisodicEdge], EpisodicNode]:
         """Process and save episode data to the graph.
 
@@ -1581,6 +1584,9 @@ class Graphiti:
 
             if not self.store_raw_episode_content:
                 ep.content = ''
+
+        if not persist:
+            return episodic_edges, episodes[0]
 
         await add_nodes_and_edges_bulk(
             self.driver,
@@ -1873,6 +1879,7 @@ class Graphiti:
         pre_extracted_nodes: list[EntityNode] | None = None,
         pre_extracted_edges: list[EntityEdge] | None = None,
         timestamps_prepared: bool = False,
+        *, prepare_only: bool = False,
     ) -> AddEpisodeResults:
         """
         Process an episode and update the graph.
@@ -1961,6 +1968,10 @@ class Graphiti:
             raise ValueError(
                 'pre_extracted_nodes and pre_extracted_edges must be supplied together'
             )
+
+        if prepare_only and (self.driver.provider != GraphProvider.NEO4J or not using_pre_extracted
+                             or uuid is None or not group_id or update_communities):
+            raise ValueError('Read-only episode preparation requires a scoped pre-extracted Neo4j episode')
 
         # group_id is stored as a property on the episode, its entities, its edges and its Saga
         if group_id is None:
@@ -2186,6 +2197,7 @@ class Graphiti:
                     saga,
                     saga_previous_episode_uuid,
                     node_episode_index_map,
+                    persist=not prepare_only,
                 )
 
                 # Update communities if requested
@@ -2236,6 +2248,130 @@ class Graphiti:
                 span.set_status('error', str(e))
                 span.record_exception(e)
                 raise e
+
+    # tell the ingestion adapter whether it must resolve, resume a legacy episode or acknowledge a receipt
+    async def prepared_episode_state(
+        self, episode_uuid: str, group_id: str, saga: str, previous_episode_uuid: str | None,
+        operation_key: str, source_sha256: str,
+    ) -> str:
+
+        if self.driver.provider != GraphProvider.NEO4J:
+            raise ValueError('Prepared commits require Neo4j')
+        rows, _, _ = await self.driver.execute_query(
+            'MATCH (e:Episodic {uuid: $episode}) '
+            'RETURN e.group_id AS group_id, e.ingest_operation_key AS operation, '
+            'e.ingest_source_sha256 AS source_sha256, e.ingest_saga AS saga, '
+            'e.ingest_previous_episode_uuid AS previous',
+            episode=episode_uuid,
+        ) # execute_query
+        if not rows:
+            return 'absent'
+        if len(rows) != 1 or rows[0]['group_id'] != group_id:
+            raise ValueError('Existing episode has no unique matching graph group')
+        saved = rows[0]
+        if saved['operation'] is None:
+            return 'legacy'
+        if (saved['operation'], saved['source_sha256'], saved['saga'], saved['previous']) != (
+            operation_key, source_sha256, saga, previous_episode_uuid,
+        ):
+            raise ValueError('Existing Neo4j receipt belongs to a different write')
+        return 'committed'
+
+    # persist a prepared Neo4j episode as one unit while the caller owns the company and execution guards
+    async def commit_prepared_episode(
+        self,
+        prepared: AddEpisodeResults,
+        *,
+        saga: str,
+        previous_episode_uuid: str | None,
+        operation_key: str,
+        source_sha256: str,
+    ) -> str:
+
+        episode = prepared.episode
+        if self.driver.provider != GraphProvider.NEO4J or not episode.group_id or not saga:
+            raise ValueError('Prepared commit requires a scoped Neo4j episode and saga')
+        if not operation_key or re.fullmatch(r'[0-9a-f]{64}', source_sha256) is None:
+            raise ValueError('Prepared commit requires a complete operation and source identity')
+        if (prepared.communities or prepared.community_edges
+                or any(node.group_id != episode.group_id or node.name_embedding is None for node in prepared.nodes)
+                or any(edge.group_id != episode.group_id or edge.fact_embedding is None for edge in prepared.edges)
+                or any(edge.group_id != episode.group_id or edge.source_node_uuid != episode.uuid
+                       for edge in prepared.episodic_edges)): # if
+            raise ValueError('Prepared commit mixes scopes or has unfinished graph source data')
+        if previous_episode_uuid == episode.uuid:
+            raise ValueError('An episode cannot precede itself')
+
+        async with self.driver.transaction() as tx:
+            # a dropped PostgreSQL session cannot let two receipts race at the Neo4j commit boundary
+            locked = await tx.run(
+                'MERGE (f:GraphIngestFence {scope: $scope}) SET f.lock_token = $token REMOVE f.lock_token',
+                scope=episode.group_id, token=str(uuid4()),
+            ) # locked
+            await locked.consume()
+            lookup = await tx.run(
+                'MATCH (e:Episodic {uuid: $episode}) '
+                'RETURN e.group_id AS group_id, e.ingest_operation_key AS operation, '
+                'e.ingest_source_sha256 AS source_sha256, e.ingest_saga AS saga, '
+                'e.ingest_previous_episode_uuid AS previous',
+                episode=episode.uuid,
+            ) # tx.run
+            records = await lookup.values('group_id', 'operation', 'source_sha256', 'saga', 'previous')
+            if len(records) > 1:
+                raise ValueError('Existing episode does not have a unique receipt')
+            previous = dict(zip(('group_id', 'operation', 'source_sha256', 'saga', 'previous'),
+                                records[0], strict=True)) if records else None
+            if previous is not None:
+                if previous['group_id'] != episode.group_id:
+                    raise ValueError('Existing episode belongs to a different graph group')
+                if previous['operation'] is not None:
+                    if (previous['operation'], previous['source_sha256'], previous['saga'], previous['previous']) != (
+                        operation_key, source_sha256, saga, previous_episode_uuid,
+                    ):
+                        raise ValueError('Existing Neo4j receipt belongs to a different write')
+                    return episode.uuid
+                # a legacy persisted episode can have partial saga links and needs the legacy repair path
+                raise ValueError('An existing episode without a receipt requires legacy reconciliation')
+
+            saga_result = await tx.run(
+                'MERGE (s:Saga {name: $saga, group_id: $group_id}) '
+                'ON CREATE SET s.uuid = $uuid, s.created_at = $created_at, s.summary = "" '
+                'WITH s OPTIONAL MATCH (s)-[:HAS_EPISODE]->(p:Episodic {uuid: $previous}) '
+                'RETURN s.uuid AS uuid, s.last_episode_uuid AS tail, p.group_id AS previous_group',
+                saga=saga, group_id=episode.group_id, uuid=str(uuid4()), created_at=episode.valid_at,
+                previous=previous_episode_uuid,
+            ) # tx.run
+            saga_record = await saga_result.single(strict=True)
+            if (saga_record['tail'] != previous_episode_uuid
+                    or (previous_episode_uuid is not None and saga_record['previous_group'] != episode.group_id)):
+                raise ValueError('The prepared episode does not extend the current saga tail')
+
+            await add_nodes_and_edges_bulk_tx(
+                tx, [episode], prepared.episodic_edges, prepared.nodes, prepared.edges, self.embedder, self.driver,
+            ) # add_nodes_and_edges_bulk_tx
+            if previous_episode_uuid is not None:
+                await self.driver.next_episode_edge_ops.save(self.driver, NextEpisodeEdge(
+                    source_node_uuid=previous_episode_uuid, target_node_uuid=episode.uuid,
+                    group_id=episode.group_id, created_at=episode.created_at,
+                ), tx=tx) # next_episode_edge_ops.save
+            await self.driver.has_episode_edge_ops.save(self.driver, HasEpisodeEdge(
+                source_node_uuid=saga_record['uuid'], target_node_uuid=episode.uuid,
+                group_id=episode.group_id, created_at=episode.created_at,
+            ), tx=tx) # has_episode_edge_ops.save
+
+            receipt = await tx.run(
+                'MATCH (s:Saga {uuid: $saga_uuid})-[:HAS_EPISODE]->(e:Episodic {uuid: $episode}) '
+                'SET s.first_episode_uuid = coalesce(s.first_episode_uuid, e.uuid), s.last_episode_uuid = e.uuid, '
+                'e.ingest_operation_key = $operation, e.ingest_source_sha256 = $source_sha256, '
+                'e.ingest_saga = $saga, e.ingest_previous_episode_uuid = $previous '
+                'RETURN e.uuid AS uuid',
+                saga_uuid=saga_record['uuid'], episode=episode.uuid, operation=operation_key,
+                source_sha256=source_sha256, saga=saga, previous=previous_episode_uuid,
+            ) # tx.run
+            if (await receipt.single(strict=True))['uuid'] != episode.uuid:
+                raise RuntimeError('Neo4j failed to verify the episode receipt before commit')
+
+        return episode.uuid
 
     async def add_episode_bulk(
         self,

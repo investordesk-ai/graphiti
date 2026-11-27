@@ -221,7 +221,10 @@ class Neo4jDriver(GraphDriver):
 
         fulltext_indices: list[LiteralString] = get_fulltext_indices(self.provider)
 
-        index_queries: list[LiteralString] = range_indices + fulltext_indices
+        index_queries: list[LiteralString] = range_indices + fulltext_indices + [
+            'CREATE CONSTRAINT graph_ingest_fence_scope IF NOT EXISTS '
+            'FOR (f:GraphIngestFence) REQUIRE f.scope IS UNIQUE',
+        ] # index_queries
 
         await semaphore_gather(*[self._execute_index_query(query) for query in index_queries])
 

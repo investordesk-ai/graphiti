@@ -177,3 +177,59 @@ async def test_exact_duplicate_replay_skips_hybrid_search_and_keeps_evidence(mon
         search.assert_not_awaited()
     finally:
         await graph.close()
+
+# a crash after attachment must roll back the graph and saga together, and replay must keep both pointers
+@pytest.mark.asyncio
+async def test_prepared_commit_rolls_back_saga_and_replays_once(monkeypatch, episode_scenario):
+
+    graph, driver, arguments = episode_scenario
+    first_id = arguments['uuid']
+    saga = str(uuid4())
+    options = {'saga': saga, 'previous_episode_uuid': None,
+               'operation_key': 'graph:job:execution:first', 'source_sha256': 'a' * 64}
+    try:
+        await graph.build_indices_and_constraints()
+        prepared = await graph.add_episode(**arguments, prepare_only=True)
+        original = driver.has_episode_edge_ops.save
+
+        async def interrupt(*args, **kwargs):
+            await original(*args, **kwargs)
+            raise ConnectionError('Injected interruption after Saga attachment')
+
+        with monkeypatch.context() as injected:
+            injected.setattr(driver.has_episode_edge_ops, 'save', interrupt)
+            with pytest.raises(ConnectionError, match='after Saga attachment'):
+                await graph.commit_prepared_episode(prepared, **options)
+
+        absent, _, _ = await driver.execute_query(
+            'MATCH (n {group_id: $group}) RETURN count(n) AS count', group=arguments['group_id'],
+        ) # execute_query
+        assert absent[0]['count'] == 0
+
+        committed = await asyncio.gather(*(
+            graph.commit_prepared_episode(prepared, **options) for _ in range(4)
+        )) # asyncio.gather
+        assert committed == [first_id] * 4
+        second_id = str(uuid4())
+        second = await graph.add_episode(**{**arguments, 'uuid': second_id}, prepare_only=True)
+        assert await graph.commit_prepared_episode(
+            second, **{**options, 'previous_episode_uuid': first_id, 'operation_key': 'graph:job:execution:second'},
+        ) == second_id
+
+        # replay the old receipt after a successor has already advanced the tail
+        assert await graph.commit_prepared_episode(prepared, **options) == first_id
+        with pytest.raises(ValueError, match='different write'):
+            await graph.commit_prepared_episode(prepared, **{**options, 'source_sha256': 'b' * 64})
+
+        rows, _, _ = await driver.execute_query(
+            'MATCH (s:Saga {name: $saga})-[:HAS_EPISODE]->(e:Episodic) '
+            'OPTIONAL MATCH (e)-[next:NEXT_EPISODE]->(:Episodic) '
+            'RETURN s.first_episode_uuid AS first, s.last_episode_uuid AS tail, '
+            'collect(DISTINCT e.uuid) AS episodes, count(next) AS links',
+            saga=saga,
+        ) # execute_query
+        assert len(rows) == 1
+        assert (rows[0]['first'], rows[0]['tail'], rows[0]['links']) == (first_id, second_id, 1)
+        assert set(rows[0]['episodes']) == {first_id, second_id}
+    finally:
+        await graph.close()
