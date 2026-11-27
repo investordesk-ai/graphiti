@@ -29,6 +29,7 @@ from graphiti_core.edges import (
     EpisodicEdge,
     create_entity_edge_embeddings,
 )
+from graphiti_core.embedding_routing import generation_group_ids
 from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.helpers import semaphore_gather
 from graphiti_core.llm_client import LLMClient
@@ -406,7 +407,10 @@ async def resolve_extracted_edges(
             episode,
         )
 
-    await create_entity_edge_embeddings(embedder, extracted_edges)
+    # the final resolution embeds every persisted edge; the Neo4j search uses its own query text
+    optimise_resolution = preserve_existing_attributes and getattr(driver, "provider", None) == GraphProvider.NEO4J
+    if not optimise_resolution:
+        await create_entity_edge_embeddings(embedder, extracted_edges)
 
     valid_edges_list: list[list[EntityEdge]] = await semaphore_gather(
         *[
@@ -435,20 +439,72 @@ async def resolve_extracted_edges(
                         valid_edges_list[i].append(oe)
                         existing_uuids.add(oe.uuid)
 
+    exact_matches = {}
+    query_vectors = {}
+    search_positions = []
+
+    for position, (edge, candidates) in enumerate(zip(extracted_edges, valid_edges_list, strict=True)):
+        if optimise_resolution and not existing_edges_override and edge.group_id:
+            generation_group_ids(driver, [edge.group_id])
+            exact = [
+                candidate for candidate in candidates if _is_exact_edge_match(edge, candidate)
+            ] # exact
+            # mixed-scope or ambiguous legacy data must take the original path
+            if len(exact) == 1 and exact[0].group_id == edge.group_id:
+                exact_matches[position] = exact[0]
+                continue
+        search_positions.append(position)
+
+    if optimise_resolution:
+        # use exactly the projection used by search(); a storage embedding can have different text
+        query_texts = list(dict.fromkeys(
+            extracted_edges[position].fact.replace('\n', ' ')
+            for position in search_positions if extracted_edges[position].fact.strip()
+        )) # query_texts
+        vectors = await semaphore_gather(*[embedder.create(input_data=[text]) for text in query_texts])
+        query_vectors = dict(zip(query_texts, vectors, strict=True))
+
+    search_options = {}
+    rerank_requests = 0
+    reused_rankings = 0
+    if optimise_resolution:
+        rankings = {}
+
+        # share only complete, identical reranker requests within this one scoped resolution
+        async def rank(query: str, passages: list[str]) -> list[tuple[str, float]]:
+            nonlocal rerank_requests, reused_rankings
+            if not passages:
+                return []
+            key = (query, tuple(passages))
+            if key not in rankings:
+                rerank_requests += 1
+                rankings[key] = tuple(await clients.cross_encoder.rank(query, passages))
+            else:
+                reused_rankings += 1
+            return list(rankings[key])
+
+        search_options['edge_rank'] = rank
+
     related_edges_results: list[SearchResults] = await semaphore_gather(
         *[
             search(
                 clients,
-                extracted_edge.fact,
-                group_ids=[extracted_edge.group_id],
+                extracted_edges[position].fact,
+                group_ids=[extracted_edges[position].group_id],
                 config=EDGE_INGEST_SEARCH,
-                search_filter=SearchFilters(edge_uuids=[edge.uuid for edge in valid_edges]),
+                search_filter=SearchFilters(edge_uuids=[edge.uuid for edge in valid_edges_list[position]]),
+                query_vector=query_vectors.get(extracted_edges[position].fact.replace('\n', ' ')),
+                **search_options,
             )
-            for extracted_edge, valid_edges in zip(extracted_edges, valid_edges_list, strict=True)
+            for position in search_positions
         ]
     )
 
-    related_edges_lists: list[list[EntityEdge]] = [result.edges for result in related_edges_results]
+    related_edges_lists = [[] for _ in extracted_edges]
+    for position, candidate in exact_matches.items():
+        related_edges_lists[position] = [candidate]
+    for position, result in zip(search_positions, related_edges_results, strict=True):
+        related_edges_lists[position] = result.edges
 
     # semantic search may legitimately shortlist only part of the endpoint-matched relationship set;
     # an exact persisted duplicate must never disappear from deterministic resolution because ranking
@@ -491,26 +547,26 @@ async def resolve_extracted_edges(
         *[
             search(
                 clients,
-                extracted_edge.fact,
-                group_ids=[extracted_edge.group_id],
+                extracted_edges[position].fact,
+                group_ids=[extracted_edges[position].group_id],
                 config=EDGE_INGEST_SEARCH,
                 search_filter=SearchFilters(),
+                query_vector=query_vectors.get(extracted_edges[position].fact.replace('\n', ' ')),
+                **search_options,
             )
-            for extracted_edge in extracted_edges
+            for position in search_positions
         ]
     )
 
-    # Remove duplicates: if an edge appears in both duplicate candidates and invalidation candidates,
-    # keep it only in duplicate candidates
-    edge_invalidation_candidates: list[list[EntityEdge]] = []
-    for related_edges, invalidation_result in zip(
-        related_edges_lists, edge_invalidation_candidate_results, strict=True
-    ):
+    # keep the two decision lists independent, removing overlaps only after both searches finish
+    edge_invalidation_candidates = [[] for _ in extracted_edges]
+    for position, invalidation_result in zip(search_positions, edge_invalidation_candidate_results, strict=True):
+        related_edges = related_edges_lists[position]
         related_uuids = {edge.uuid for edge in related_edges}
         deduplicated = [
             edge for edge in invalidation_result.edges if edge.uuid not in related_uuids
         ]
-        edge_invalidation_candidates.append(deduplicated)
+        edge_invalidation_candidates[position] = deduplicated
 
     logger.debug(
         f'Related edges: {[e.uuid for edges_lst in related_edges_lists for e in edges_lst]}'
@@ -626,6 +682,14 @@ async def resolve_extracted_edges(
         create_entity_edge_embeddings(embedder, resolved_edges),
         create_entity_edge_embeddings(embedder, invalidated_edges),
     )
+
+    if optimise_resolution:
+        logger.info(
+            f"[RESOLVE_EXTRACTED_EDGES] Resolved {len(extracted_edges)} Neo4j edges; "
+            f"exact_duplicates={len(exact_matches)} hybrid_searches={2 * len(search_positions)} "
+            f"query_embedding_requests={len(query_vectors)} rerank_requests={rerank_requests} "
+            f"rerank_reuses={reused_rankings}"
+        ) # logger.info
 
     return resolved_edges, invalidated_edges, new_edges
 
@@ -1275,6 +1339,16 @@ def _edge_resolution_context(extracted_edge, related_edges, existing_edges) -> d
     return context
 
 
+# check the same identity for early and ordinary duplicate resolution
+def _is_exact_edge_match(extracted: EntityEdge, candidate: EntityEdge) -> bool:
+    return (
+        candidate.source_node_uuid == extracted.source_node_uuid
+        and candidate.target_node_uuid == extracted.target_node_uuid
+        and candidate.name == extracted.name
+        and _normalize_string_exact(candidate.fact) == _normalize_string_exact(extracted.fact)
+    ) # return
+
+
 # batch inference while retaining the existing fast paths and per-edge validation
 async def _batch_edge_decisions(llm_client, extracted_edges, related_lists, existing_lists) -> dict:
 
@@ -1285,18 +1359,7 @@ async def _batch_edge_decisions(llm_client, extracted_edges, related_lists, exis
         if not related and not existing:
             continue
 
-        exact = False
-        for candidate in related:
-            if (
-                candidate.source_node_uuid == edge.source_node_uuid
-                and candidate.target_node_uuid == edge.target_node_uuid
-                and candidate.name == edge.name
-                and _normalize_string_exact(candidate.fact) == _normalize_string_exact(edge.fact)
-            ):
-                exact = True
-                break
-
-        if not exact:
+        if not any(_is_exact_edge_match(edge, candidate) for candidate in related):
             pending.append({
                 "edge_id": edge.uuid,
                 "context": _edge_resolution_context(edge, related, existing),
@@ -1481,14 +1544,8 @@ async def resolve_extracted_edge(
         return extracted_edge, [], []
 
     # Fast path: if the relation type, fact text and endpoints already exist verbatim, reuse the matching edge.
-    normalized_fact = _normalize_string_exact(extracted_edge.fact)
     for edge in related_edges:
-        if (
-            edge.source_node_uuid == extracted_edge.source_node_uuid
-            and edge.target_node_uuid == extracted_edge.target_node_uuid
-            and edge.name == extracted_edge.name
-            and _normalize_string_exact(edge.fact) == normalized_fact
-        ):
+        if _is_exact_edge_match(extracted_edge, edge):
             resolved = edge
 
             if preserve_existing_attributes:

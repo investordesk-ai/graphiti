@@ -16,7 +16,7 @@ limitations under the License.
 
 import logging
 from collections import defaultdict
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from time import time
 from typing import Any
@@ -68,6 +68,8 @@ from graphiti_core.tracer import NoOpTracer, Tracer
 
 logger = logging.getLogger(__name__)
 
+EdgeRank = Callable[[str, list[str]], Awaitable[list[tuple[str, float]]]]
+
 
 def _enum_value(value: Any) -> Any:
     return value.value if hasattr(value, 'value') else value
@@ -105,6 +107,8 @@ async def search(
     bfs_origin_node_uuids: list[str] | None = None,
     query_vector: list[float] | None = None,
     driver: GraphDriver | None = None,
+    *,
+    edge_rank: EdgeRank | None = None,
 ) -> SearchResults:
     start = time()
     from graphiti_core.embedding_routing import current_graph_embedding_route, generation_group_ids
@@ -189,6 +193,7 @@ async def search(
                 config.limit,
                 config.reranker_min_score,
                 search_tracer,
+                edge_rank=edge_rank,
             ),
             node_search(
                 driver,
@@ -268,6 +273,8 @@ async def edge_search(
     limit=DEFAULT_SEARCH_LIMIT,
     reranker_min_score: float = 0,
     search_tracer: Tracer | None = None,
+    *,
+    edge_rank: EdgeRank | None = None,
 ) -> tuple[list[EntityEdge], list[float]]:
     if config is None:
         return [], []
@@ -410,7 +417,8 @@ async def edge_search(
                     'search.edge_search.cross_encoder_rank',
                     {'candidate_count': len(fact_to_uuid_map)},
                 ):
-                    reranked_facts = await cross_encoder.rank(query, list(fact_to_uuid_map.keys()))
+                    rank = edge_rank if edge_rank is not None else cross_encoder.rank
+                    reranked_facts = await rank(query, list(fact_to_uuid_map.keys()))
                 reranked_uuids = []
                 edge_scores = []
                 for fact, score in reranked_facts:

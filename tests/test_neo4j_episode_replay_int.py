@@ -122,3 +122,58 @@ async def test_episode_replay_after_post_commit_interruption(monkeypatch, episod
         assert links[0]['count'] == 1
     finally:
         await graph.close()
+
+# a stored exact match already settles resolution, even when the new evidence uses another episode
+@pytest.mark.asyncio
+async def test_exact_duplicate_replay_skips_hybrid_search_and_keeps_evidence(monkeypatch, episode_scenario):
+
+    from graphiti_core.edges import EntityEdge
+    from graphiti_core.utils.maintenance import edge_operations
+
+    graph, driver, arguments = episode_scenario
+    original_id = arguments['uuid']
+    subsequent_id = str(uuid4())
+    source, target = arguments['pre_extracted_nodes']
+    date = arguments['reference_time']
+    edge = EntityEdge(
+        name = 'REPORTED', fact = 'Company reported revenue of EUR 12 million.',
+        group_id = arguments['group_id'], source_node_uuid = source.uuid,
+        target_node_uuid = target.uuid, created_at = date, valid_at = date,
+        attributes = {'extraction_score': 0.85},
+    ) # EntityEdge
+    arguments['pre_extracted_edges'] = [edge]
+    arguments['saga'] = str(uuid4())
+    graph.clients.cross_encoder.rank = AsyncMock(return_value = [])
+
+    try:
+        await graph.build_indices_and_constraints()
+        first = await graph.add_episode(**arguments)
+        assert [stored.uuid for stored in first.edges] == [edge.uuid]
+
+        search = AsyncMock(side_effect = AssertionError('Exact duplicate should not call hybrid search'))
+        monkeypatch.setattr(edge_operations, 'search', search)
+        subsequent_edge = edge.model_copy(update = {'uuid': str(uuid4()), 'attributes': {'extraction_score': 0.9}})
+        arguments.update(uuid = subsequent_id, pre_extracted_edges = [subsequent_edge],
+                         saga_previous_episode_uuid = original_id)
+        for _ in range(2):
+            replayed = await graph.add_episode(**arguments)
+            assert [stored.uuid for stored in replayed.edges] == [edge.uuid]
+            assert replayed.episode.entity_edges == [edge.uuid]
+
+        records, _, _ = await driver.execute_query(
+            'MATCH (s:Entity)-[edge:RELATES_TO]->(t:Entity) WHERE edge.group_id = $group '
+            'RETURN edge.uuid AS uuid, edge.fact AS fact, edge.episodes AS episodes, edge.valid_at AS valid_at, '
+            'edge.extraction_score AS score, s.uuid AS source, t.uuid AS target',
+            group = arguments['group_id'],
+        ) # execute_query
+        assert len(records) == 1
+        record = records[0]
+        assert (record['uuid'], record['fact'], record['source'], record['target']) == (
+            edge.uuid, edge.fact, source.uuid, target.uuid,
+        )
+        assert record['episodes'] == [original_id, subsequent_id]
+        assert record['valid_at'].to_native() == date
+        assert record['score'] == 0.9
+        search.assert_not_awaited()
+    finally:
+        await graph.close()

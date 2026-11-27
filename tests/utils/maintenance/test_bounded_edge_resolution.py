@@ -160,3 +160,48 @@ def test_prompt_limit_preserves_individual_evidence(monkeypatch):
 # no extracted facts require no model resolution
 def test_no_edges_need_no_model_call(monkeypatch):
     assert resolve(monkeypatch, 0) == []
+
+# one query vector and one identical ranking serve both ordered candidate lists
+def test_neo4j_resolution_shares_exact_query_inputs(monkeypatch):
+
+    from graphiti_core.driver.driver import GraphProvider
+
+    now = datetime(2026, 1, 1, tzinfo = timezone.utc)
+    group = 'company'
+    episode = EpisodicNode(name = 'Report', group_id = group, valid_at = now, source = EpisodeType.text,
+                           content = 'Revenue of EUR 12 million', source_description = 'Report')
+    source, target = [EntityNode(name = label, group_id = group) for label in ('ACME', 'Revenue')]
+    new = EntityEdge(group_id = group, name = 'REPORTED', source_node_uuid = source.uuid,
+                     target_node_uuid = target.uuid, fact = 'Revenue:\nEUR 12 million', created_at = now)
+    old = new.model_copy(update = {'uuid': str(uuid4()), 'fact': 'Reported EUR 12 million of revenue'})
+    vector = [1.0, 0.0]
+    embedder = SimpleNamespace(create = AsyncMock(return_value = vector),
+                              create_batch = AsyncMock(return_value = [vector]))
+    ranker = SimpleNamespace(rank = AsyncMock(return_value = [(old.fact, 1.0)]))
+    model = AsyncMock(return_value = {'duplicate_facts': [0], 'contradicted_existing_facts': [],
+                                      'contradicted_invalidation_candidates': []})
+    clients = SimpleNamespace(driver = SimpleNamespace(provider = GraphProvider.NEO4J), embedder = embedder,
+                              cross_encoder = ranker, llm_client = SimpleNamespace(generate_response = model))
+    filters = []
+
+    async def search(clients, fact, **options):
+        assert fact == new.fact
+        assert options['query_vector'] == vector
+        filters.append(options['search_filter'].edge_uuids)
+        assert await options['edge_rank'](fact, [old.fact]) == [(old.fact, 1.0)]
+        return SimpleNamespace(edges = [old])
+
+    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value = [old]))
+    monkeypatch.setattr(edge_operations, 'search', search)
+
+    resolved, invalidated, created = asyncio.run(edge_operations.resolve_extracted_edges(
+        clients, [new], episode, [source, target], {}, {}, preserve_existing_attributes = True,
+        timestamps_prepared = True,
+    )) # asyncio.run
+    assert (invalidated, created) == ([], [])
+    assert [edge.uuid for edge in resolved] == [old.uuid]
+    assert resolved[0].episodes == [episode.uuid]
+    assert filters == [[old.uuid], None]
+    embedder.create.assert_awaited_once_with(input_data = ['Revenue: EUR 12 million'])
+    embedder.create_batch.assert_awaited_once_with([old.fact])
+    ranker.rank.assert_awaited_once_with(new.fact, [old.fact])
