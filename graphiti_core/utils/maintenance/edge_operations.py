@@ -17,7 +17,9 @@ limitations under the License.
 import logging
 import re
 
+from asyncio import CancelledError
 from datetime import date, datetime
+from itertools import chain
 from time import time
 
 from pydantic import BaseModel, Field, StrictInt, ValidationError, create_model
@@ -50,6 +52,7 @@ from graphiti_core.search.search import search
 from graphiti_core.search.search_config import EdgeReranker, SearchResults
 from graphiti_core.search.search_config_recipes import EDGE_HYBRID_SEARCH_RRF
 from graphiti_core.search.search_filters import SearchFilters
+from graphiti_core.tracer import NoOpTracer
 from graphiti_core.utils.datetime_utils import ensure_utc, utc_now
 from graphiti_core.utils.maintenance.attribute_utils import apply_capped_attributes
 from graphiti_core.utils.maintenance.dedup_helpers import _normalize_string_exact
@@ -413,6 +416,9 @@ async def resolve_extracted_edges(
     if not optimise_resolution:
         await create_entity_edge_embeddings(embedder, extracted_edges)
 
+    tracer = getattr(clients, 'tracer', None)
+    trace_final_embeddings = optimise_resolution and tracer is not None and not isinstance(tracer, NoOpTracer)
+
     endpoint_pairs = [(edge.source_node_uuid, edge.target_node_uuid) for edge in extracted_edges]
     queried_pairs = list(dict.fromkeys(endpoint_pairs)) if optimise_resolution else endpoint_pairs
     endpoint_results = await semaphore_gather(
@@ -424,6 +430,11 @@ async def resolve_extracted_edges(
         valid_edges_list = [[edge.model_copy(deep=True) for edge in by_pair[pair]] for pair in endpoint_pairs]
     else:
         valid_edges_list = endpoint_results
+
+    # snapshot persisted facts before overrides or reconciliation can change the candidates
+    endpoint_facts = [
+        ((edge.group_id, edge.uuid), edge.fact) for result in endpoint_results for edge in result
+    ] if trace_final_embeddings else []
 
     # Merge override edges (e.g. from the recent Redis dedup cache) into
     # the per-extracted-edge candidate lists so that recently resolved edges
@@ -641,6 +652,18 @@ async def resolve_extracted_edges(
 
         edge_types_lst.append(extracted_edge_types)
 
+    # use only facts from existing scoped reads; conflicting snapshots cannot prove unchanged input
+    persisted_facts: dict[tuple[str, str], str | None] = {}
+    if trace_final_embeddings:
+        search_facts = (
+            ((edge.group_id, edge.uuid), edge.fact)
+            for result in chain(related_edges_results, edge_invalidation_candidate_results)
+            for edge in result.edges
+        )
+        for identity, fact in chain(endpoint_facts, search_facts):
+            if persisted_facts.setdefault(identity, fact) != fact:
+                persisted_facts[identity] = None
+
     # collect bounded decisions before applying the existing per-edge reconciliation
     batch_decisions = await _batch_edge_decisions(
         llm_client, extracted_edges, related_edges_lists, edge_invalidation_candidates,
@@ -695,10 +718,39 @@ async def resolve_extracted_edges(
     logger.debug(f'Resolved edges: {[e.uuid for e in resolved_edges]}')
     logger.debug(f'New edges (non-duplicates): {[e.uuid for e in new_edges]}')
 
-    await semaphore_gather(
-        create_entity_edge_embeddings(embedder, resolved_edges),
-        create_entity_edge_embeddings(embedder, invalidated_edges),
-    )
+    # trace the two final storage batches with the original inputs and exception behaviour
+    async def embed_final(edges: list[EntityEdge], kind: str) -> None:
+        if not trace_final_embeddings:
+            await create_entity_edge_embeddings(embedder, edges)
+            return
+
+        inputs = [edge for edge in edges if edge.fact]
+        unchanged_count = sum(persisted_facts.get((edge.group_id, edge.uuid)) == edge.fact for edge in inputs)
+        failure = None
+        with tracer.start_span('edge_embeddings.final') as span:
+            span.add_attributes({
+                'graph.embedding.kind': kind,
+                'graph.embedding.input_count': len(inputs),
+                'graph.embedding.distinct_edge_count': len({(edge.group_id, edge.uuid) for edge in inputs}),
+                'graph.embedding.unchanged_fact_count': unchanged_count,
+                # candidate reads omit stored vectors and cannot establish their physical generation
+                'graph.embedding.stored_generation_evidence': 'unobserved',
+            })
+            try:
+                await create_entity_edge_embeddings(embedder, edges)
+            except BaseException as error:
+                # do not export provider exception messages, which can include source text
+                failure = error
+                span.set_status('error')
+                span.add_attributes({
+                    'graph.embedding.outcome': 'cancelled' if isinstance(error, CancelledError) else 'failed',
+                })
+            else:
+                span.add_attributes({'graph.embedding.outcome': 'completed'})
+        if failure is not None:
+            raise failure
+
+    await semaphore_gather(embed_final(resolved_edges, 'resolved'), embed_final(invalidated_edges, 'invalidated'))
 
     if optimise_resolution:
         logger.info(

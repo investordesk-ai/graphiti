@@ -164,6 +164,7 @@ def test_no_edges_need_no_model_call(monkeypatch):
 # one query vector and one identical ranking serve both ordered candidate lists
 def test_neo4j_resolution_shares_exact_query_inputs(monkeypatch):
 
+    from contextlib import contextmanager
     from graphiti_core.driver.driver import GraphProvider
 
     now = datetime(2026, 1, 1, tzinfo = timezone.utc)
@@ -183,6 +184,15 @@ def test_neo4j_resolution_shares_exact_query_inputs(monkeypatch):
     clients = SimpleNamespace(driver = SimpleNamespace(provider = GraphProvider.NEO4J), embedder = embedder,
                               cross_encoder = ranker, llm_client = SimpleNamespace(generate_response = model))
     filters = []
+    spans = []
+
+    @contextmanager
+    def start_span(name):
+        attributes = {}
+        yield SimpleNamespace(add_attributes = attributes.update)
+        spans.append((name, attributes))
+
+    clients.tracer = SimpleNamespace(start_span = start_span)
 
     async def search(clients, fact, **options):
         assert fact == new.fact
@@ -205,6 +215,14 @@ def test_neo4j_resolution_shares_exact_query_inputs(monkeypatch):
     embedder.create.assert_awaited_once_with(input_data = ['Revenue: EUR 12 million'])
     embedder.create_batch.assert_awaited_once_with([old.fact])
     ranker.rank.assert_awaited_once_with(new.fact, [old.fact])
+    final = {attrs['graph.embedding.kind']: attrs for name, attrs in spans if name == 'edge_embeddings.final'}
+    assert set(final) == {'resolved', 'invalidated'}
+    assert final['resolved'] == {
+        'graph.embedding.kind': 'resolved', 'graph.embedding.input_count': 1,
+        'graph.embedding.distinct_edge_count': 1, 'graph.embedding.unchanged_fact_count': 1,
+        'graph.embedding.stored_generation_evidence': 'unobserved', 'graph.embedding.outcome': 'completed',
+    }
+    assert final['invalidated']['graph.embedding.input_count'] == 0
 
 # only disjoint periods on fully typed supporting attachments can bypass the model
 def test_typed_financial_links_preserve_conflict_fallback(monkeypatch):
