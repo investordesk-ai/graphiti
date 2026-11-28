@@ -236,7 +236,8 @@ def test_typed_financial_links_preserve_conflict_fallback(monkeypatch):
     ) # clients
 
     async def search(clients, fact, **options):
-        selected = [old] if options['search_filter'].edge_uuids is None else []
+        assert options['search_filter'].edge_uuids is None  # no endpoints; still search for contradictions
+        selected = [old]
         return SimpleNamespace(edges = selected)
 
     monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value = []))
@@ -259,3 +260,39 @@ def test_typed_financial_links_preserve_conflict_fallback(monkeypatch):
         assert [edge.uuid for edge in created] == [new.uuid]
         assert resolved[0].episodes == [episode.uuid]
         assert model.await_count == expected_model_calls
+
+
+# Repeated directed pairs share one lookup, including when the reverse pair is also present.
+def test_neo4j_endpoint_reads_are_shared_only_for_identical_directed_pairs(monkeypatch):
+
+    from graphiti_core.driver.driver import GraphProvider
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    episode = EpisodicNode(name='Report', group_id='company', source=EpisodeType.text,
+                           content='Three distinct relationships', source_description='Report', valid_at=now)
+    a, b = [EntityNode(name=name, group_id='company') for name in ('A', 'B')]
+    edges = [EntityEdge(group_id='company', name='RELATED_TO', source_node_uuid=src.uuid,
+                        target_node_uuid=dst.uuid, fact=f'Source fact {index}', created_at=now,
+                        episodes=[episode.uuid])
+             for index, (src, dst) in enumerate(((a, b), (a, b), (b, a)))]
+    between = AsyncMock(side_effect=lambda *args: [])
+    monkeypatch.setattr(EntityEdge, 'get_between_nodes', between)
+    search = AsyncMock(return_value=SimpleNamespace(edges=[]))
+    monkeypatch.setattr(edge_operations, 'search', search)
+    monkeypatch.setattr(edge_operations, 'create_entity_edge_embeddings', AsyncMock())
+    model = AsyncMock()
+    driver = SimpleNamespace(provider=GraphProvider.NEO4J)
+    clients = SimpleNamespace(driver=driver, embedder=SimpleNamespace(create=AsyncMock(return_value=[1.0])),
+                              cross_encoder=SimpleNamespace(rank=AsyncMock()),
+                              llm_client=SimpleNamespace(generate_response=model))
+
+    resolved, invalidated, new = asyncio.run(edge_operations.resolve_extracted_edges(
+        clients, edges, episode, [a, b], {}, {}, preserve_existing_attributes=True, timestamps_prepared=True,
+    ))
+    assert [call.args[1:] for call in between.await_args_list] == [(a.uuid, b.uuid), (b.uuid, a.uuid)]
+    assert search.await_count == 3
+    assert all(call.kwargs['search_filter'].edge_uuids is None for call in search.await_args_list)
+    assert [edge.fact for edge in resolved] == [edge.fact for edge in edges]
+    assert all(edge.episodes == [episode.uuid] for edge in resolved)
+    assert new == resolved and not invalidated
+    model.assert_not_awaited()

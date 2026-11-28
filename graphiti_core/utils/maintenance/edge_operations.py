@@ -413,12 +413,17 @@ async def resolve_extracted_edges(
     if not optimise_resolution:
         await create_entity_edge_embeddings(embedder, extracted_edges)
 
-    valid_edges_list: list[list[EntityEdge]] = await semaphore_gather(
-        *[
-            EntityEdge.get_between_nodes(driver, edge.source_node_uuid, edge.target_node_uuid)
-            for edge in extracted_edges
-        ]
+    endpoint_pairs = [(edge.source_node_uuid, edge.target_node_uuid) for edge in extracted_edges]
+    queried_pairs = list(dict.fromkeys(endpoint_pairs)) if optimise_resolution else endpoint_pairs
+    endpoint_results = await semaphore_gather(
+        *[EntityEdge.get_between_nodes(driver, source, target) for source, target in queried_pairs]
     )
+    if optimise_resolution and len(queried_pairs) != len(endpoint_pairs):
+        by_pair = dict(zip(queried_pairs, endpoint_results, strict=True))
+        # Each resolution owns its candidate snapshots, including mutable provenance and attributes.
+        valid_edges_list = [[edge.model_copy(deep=True) for edge in by_pair[pair]] for pair in endpoint_pairs]
+    else:
+        valid_edges_list = endpoint_results
 
     # Merge override edges (e.g. from the recent Redis dedup cache) into
     # the per-extracted-edge candidate lists so that recently resolved edges
@@ -486,6 +491,12 @@ async def resolve_extracted_edges(
 
         search_options['edge_rank'] = rank
 
+    # Neo4j cannot return an endpoint match for an explicitly empty UUID filter.
+    # The group-wide contradiction search still runs for these edges.
+    related_search_positions = [
+        position for position in search_positions
+        if not optimise_resolution or valid_edges_list[position]
+    ]
     related_edges_results: list[SearchResults] = await semaphore_gather(
         *[
             search(
@@ -497,14 +508,14 @@ async def resolve_extracted_edges(
                 query_vector=query_vectors.get(extracted_edges[position].fact.replace('\n', ' ')),
                 **search_options,
             )
-            for position in search_positions
+            for position in related_search_positions
         ]
     )
 
     related_edges_lists = [[] for _ in extracted_edges]
     for position, candidate in exact_matches.items():
         related_edges_lists[position] = [candidate]
-    for position, result in zip(search_positions, related_edges_results, strict=True):
+    for position, result in zip(related_search_positions, related_edges_results, strict=True):
         related_edges_lists[position] = result.edges
 
     # semantic search may legitimately shortlist only part of the endpoint-matched relationship set;
@@ -692,7 +703,7 @@ async def resolve_extracted_edges(
     if optimise_resolution:
         logger.info(
             f"[RESOLVE_EXTRACTED_EDGES] Resolved {len(extracted_edges)} Neo4j edges; "
-            f"exact_duplicates={len(exact_matches)} hybrid_searches={2 * len(search_positions)} "
+            f"exact_duplicates={len(exact_matches)} hybrid_searches={len(search_positions) + len(related_search_positions)} "
             f"query_embedding_requests={len(query_vectors)} rerank_requests={rerank_requests} "
             f"rerank_reuses={reused_rankings}"
         ) # logger.info
