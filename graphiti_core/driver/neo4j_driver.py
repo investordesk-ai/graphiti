@@ -224,6 +224,8 @@ class Neo4jDriver(GraphDriver):
         index_queries: list[LiteralString] = range_indices + fulltext_indices + [
             'CREATE CONSTRAINT graph_ingest_fence_scope IF NOT EXISTS '
             'FOR (f:GraphIngestFence) REQUIRE f.scope IS UNIQUE',
+            'CREATE CONSTRAINT graph_cancelled_ingest IF NOT EXISTS '
+            'FOR (c:GraphCancelledIngest) REQUIRE (c.scope, c.operation) IS UNIQUE',
         ] # index_queries
 
         await semaphore_gather(*[self._execute_index_query(query) for query in index_queries])

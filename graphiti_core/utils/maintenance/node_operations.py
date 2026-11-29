@@ -19,6 +19,7 @@ import logging
 import math
 import re
 from uuid import NAMESPACE_URL, uuid5
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from time import time
 from typing import Any
@@ -586,6 +587,10 @@ async def _resolve_with_llm(
             'name': node.name,
             'entity_type': node.labels,
             'entity_type_description': _get_entity_type_description(node.labels, entity_types_dict),
+            **({'source_mention': {'start':node.attributes['evidence_mention_start'],
+                                   'end':node.attributes['evidence_mention_end'],
+                                   'quotation':node.summary}}
+               if 'evidence_mention_start' in node.attributes else {}),
         }
         for i, node in enumerate(llm_extracted_nodes)
     ]
@@ -613,7 +618,7 @@ async def _resolve_with_llm(
 
     existing_nodes_context = [
         {
-            **candidate.attributes,
+            **{key:value for key,value in candidate.attributes.items() if not key.startswith('evidence_')},
             'candidate_id': i,
             'name': candidate.name,
             'entity_types': candidate.labels,
@@ -682,6 +687,10 @@ async def _resolve_with_llm(
             model_diagnostics = dict(error.diagnostics)
         validation_errors = [f'{type(error).__name__}: {error}']
 
+    unverified = set()
+    unverified_ids = llm_response.get('unverified_entity_ids') if isinstance(llm_response, dict) else None
+    if isinstance(unverified_ids, list):
+        unverified.update(value for value in unverified_ids if type(value) is int)
     # valid small-model peers survive; only unresolved individual nodes use the main model
     source_retained_without_validation = False
     for relative_id, original_index in enumerate(state.unresolved_indices):
@@ -714,6 +723,9 @@ async def _resolve_with_llm(
             ) # _validate_node_resolution_response
             if 0 in repaired:
                 validated[relative_id] = repaired[0].model_copy(update = {'id': relative_id})
+                unverified_ids = repaired_response.get('unverified_entity_ids')
+                if isinstance(unverified_ids, list) and any(type(value) is int and value == 0 for value in unverified_ids):
+                    unverified.add(relative_id)
                 continue
             validation_errors = errors
         except Exception as error:
@@ -746,6 +758,7 @@ async def _resolve_with_llm(
             validation_errors = [f'{type(error).__name__}: {error}']
         # an unresolved duplicate reference cannot delete its source or authorise merging it into another node
         validated[relative_id] = NodeDuplicate(id = relative_id, name = node.name, duplicate_candidate_id = -1)
+        unverified.add(relative_id)
         source_retained_without_validation = True
         logger.warning(
             f'[RESOLVE_WITH_LLM] Filtered invalid duplicate decision for node {node.uuid}; '
@@ -760,6 +773,7 @@ async def _resolve_with_llm(
     if checkpoint is not None and not source_retained_without_validation and len(validated) == len(llm_extracted_nodes):
         await checkpoint(llm_client, identity, {
             'entity_resolutions': [decision.model_dump(mode='json') for decision in validated.values()],
+            'unverified_entity_ids': sorted(unverified),
         })
 
     node_resolutions: list[NodeDuplicate] = list(validated.values())
@@ -789,6 +803,16 @@ async def _resolve_with_llm(
             sorted(received_ids),
         )
 
+    same_candidate = defaultdict(list)
+    for resolution in node_resolutions:
+        if 0 <= resolution.id < len(state.unresolved_indices) and resolution.duplicate_candidate_id >= 0:
+            source = extracted_nodes[state.unresolved_indices[resolution.id]]
+            if 'evidence_mention_start' in source.attributes:
+                same_candidate[resolution.duplicate_candidate_id].append(resolution.id)
+    for identifiers in same_candidate.values():
+        if len(identifiers)>1:
+            unverified.update(identifiers)
+
     for resolution in node_resolutions:
         relative_id: int = resolution.id
         duplicate_candidate_id: int = resolution.duplicate_candidate_id
@@ -811,7 +835,10 @@ async def _resolve_with_llm(
         extracted_node = extracted_nodes[original_index]
 
         resolved_node: EntityNode
-        if duplicate_candidate_id == -1:
+        if relative_id in unverified:
+            extracted_node.attributes['evidence_identity_unverified'] = True
+            resolved_node = extracted_node
+        elif duplicate_candidate_id == -1:
             resolved_node = extracted_node
         elif duplicate_candidate_id in candidates_by_id:
             resolved_node = _promote_resolved_node(
@@ -1020,7 +1047,10 @@ async def resolve_extracted_nodes(
         local_state = DedupResolutionState(
             resolved_nodes=[None], uuid_map={}, unresolved_indices=[]
         )
-        _resolve_with_similarity([node], indexes, local_state)
+        exact = [candidate for candidate in candidates
+                 if _normalize_string_exact(candidate.name) == _normalize_string_exact(node.name)]
+        if 'evidence_mention_start' not in node.attributes and len(exact) <= 1:
+            _resolve_with_similarity([node], indexes, local_state)
         if local_state.resolved_nodes[0] is not None:
             _commit_resolution(
                 state,
@@ -1239,6 +1269,8 @@ async def _extract_entity_summaries_batch(
 
     for node in nodes:
         # Check if node should be summarized at all
+        if node.attributes.get('evidence_summary_version') == 1:
+            continue
         if should_summarize_node is not None and not await should_summarize_node(node):
             continue
 

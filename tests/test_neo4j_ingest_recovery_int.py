@@ -211,3 +211,60 @@ async def test_typed_observations_agree_with_serial_semantic_resolution(monkeypa
         assert snapshots[0] == snapshots[1]
     finally:
         await graph.close()
+
+# effective-time and knowledge-time filters use only closing evidence the caller can access
+@pytest.mark.asyncio
+async def test_private_later_closure_cannot_change_public_history(sandbox_neo4j_driver):
+
+    from graphiti_core.driver.driver import GraphProvider
+    from graphiti_core.search.search_filters import SearchFilters, edge_search_filter_query_constructor
+
+    driver = sandbox_neo4j_driver
+    group = f'evidence_{uuid4().hex}'
+    public_id, private_id, foreign_id = (str(uuid4()) for _ in range(3))
+    first = datetime(2023, 1, 1, tzinfo=timezone.utc)
+    effective = datetime(2024, 3, 1, tzinfo=timezone.utc)
+    entered = datetime(2024, 6, 1, tzinfo=timezone.utc)
+    public_edge = EntityEdge(source_node_uuid=str(uuid4()), target_node_uuid=str(uuid4()), group_id=group,
+        name='MEMBER_OF', fact='A joined B from 1 January 2023.', created_at=first, valid_at=first,
+        episodes=[public_id], attributes={'evidence_temporal_version':1}) # public_edge
+    public_edge.record_evidence_closure(private_id, effective)
+    public_edge.record_evidence_closure(foreign_id, effective)
+    closures = public_edge.evidence_closures()
+    assert len(closures) == 2
+    output = [row[0] for row in closures], [row[1] for row in closures]
+
+    try:
+        await driver.execute_query(
+            """CREATE (p:Episodic {uuid:$public_id, group_id:$group, created_at:$first})
+            CREATE (x:Episodic {uuid:$private_id, group_id:$group, created_at:$entered})
+            CREATE (f:Episodic {uuid:$foreign_id, group_id:$group + '_foreign', created_at:$first})
+            CREATE (n:Entity {group_id:$group})-[e:RELATES_TO {group_id:$group, uuid:$edge_id,
+              episodes:[$public_id], valid_at:$first, evidence_temporal_version:1,
+              evidence_closure_episode_uuids:$closure_ids, evidence_closure_effective_millis:$closure_times}]->
+              (m:Entity {group_id:$group})""",
+            group=group, public_id=public_id, private_id=private_id, foreign_id=foreign_id, first=first,
+            entered=entered, edge_id=public_edge.uuid, closure_ids=output[0], closure_times=output[1],
+        ) # execute_query
+        for allowed, world_time, knowledge_time, visible in (
+            ([public_id], entered, entered, True),
+            ([public_id, foreign_id], entered, entered, True),
+            ([public_id, private_id], first, entered, True),
+            ([public_id, private_id], effective, effective, True),
+            ([public_id, private_id], effective, entered, False),
+            ([private_id], first, entered, False),
+        ):
+            conditions, params = edge_search_filter_query_constructor(
+                SearchFilters(episode_uuids=allowed, episode_created_at_lte=knowledge_time, evidence_as_of=world_time),
+                GraphProvider.NEO4J,
+            ) # edge_search_filter_query_constructor
+            rows, _, _ = await driver.execute_query(
+                f"MATCH (n)-[e:RELATES_TO]->(m) WHERE e.uuid=$edge_id {' '.join('AND ' + x for x in conditions)} "
+                "RETURN e.uuid AS uuid",
+                edge_id=public_edge.uuid, **params,
+            ) # execute_query
+            assert bool(rows) is visible, (allowed, world_time, knowledge_time)
+    finally:
+        await driver.execute_query("MATCH (n) WHERE n.group_id IN [$group, $group + '_foreign'] DETACH DELETE n",
+                                   group=group)
+        await driver.close()

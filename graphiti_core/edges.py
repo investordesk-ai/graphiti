@@ -288,6 +288,36 @@ class EntityEdge(Edge):
         default={}, description='Additional attributes of the edge. Dependent on edge name'
     )
 
+    # retain an immutable world-time closure instead of mutating the original assertion's interval
+    def record_evidence_closure(self, episode_uuid: str, effective_at: datetime) -> None:
+        if not episode_uuid or effective_at.tzinfo is None or effective_at.utcoffset() is None:
+            raise ValueError('A temporal closure needs an episode and an effective date')
+        self._store_evidence_closures([
+            *self.evidence_closures(), (episode_uuid,int(effective_at.timestamp() * 1000)),
+        ])
+
+    # preserve every distinct closure when several resolution snapshots contain the same edge
+    def merge_evidence_closures(self, other: 'EntityEdge') -> None:
+        closures = [*self.evidence_closures(),*other.evidence_closures()]
+        if closures:
+            self._store_evidence_closures(closures)
+
+    # Neo4j supports parallel primitive property lists for these persisted closure records
+    def evidence_closures(self) -> list[tuple[str,int]]:
+        episodes = self.attributes.get('evidence_closure_episode_uuids',[])
+        effective = self.attributes.get('evidence_closure_effective_millis',[])
+        if (not isinstance(episodes,list) or not isinstance(effective,list) or len(episodes)!=len(effective)
+            or any(not isinstance(item,str) or not item for item in episodes)
+            or any(type(item) is not int for item in effective)):
+            raise ValueError('The graph edge has an invalid temporal closure journal')
+        return list(zip(episodes,effective,strict=True))
+
+    # retain a deterministic order for retries, parallel reconciliation and physical readback
+    def _store_evidence_closures(self, closures: list[tuple[str,int]]) -> None:
+        ordered = sorted(set(closures))
+        self.attributes['evidence_closure_episode_uuids'] = [episode for episode,_ in ordered]
+        self.attributes['evidence_closure_effective_millis'] = [effective for _,effective in ordered]
+
     async def generate_embedding(self, embedder: EmbedderClient):
         start = time()
 

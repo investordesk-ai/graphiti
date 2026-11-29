@@ -314,3 +314,35 @@ def test_neo4j_endpoint_reads_are_shared_only_for_identical_directed_pairs(monke
     assert all(edge.episodes == [episode.uuid] for edge in resolved)
     assert new == resolved and not invalidated
     model.assert_not_awaited()
+
+# two new, contradictory assertions that share the same target enter reconciliation in this very episode
+def test_source_siblings_remain_separate_with_attributed_conflict(monkeypatch):
+
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    episode = EpisodicNode(name='Report', group_id='company', source=EpisodeType.text,
+        content='A was named sole director. B was named sole director.', source_description='Report', valid_at=now)
+    company = EntityNode(name='Company', group_id='company')
+    people = [EntityNode(name=name, group_id='company') for name in ('A','B')]
+    incoming = [EntityEdge(name='EXECUTIVE_OF', source_node_uuid=person.uuid, target_node_uuid=company.uuid,
+        group_id='company', fact=f'{person.name} was named sole director.', episodes=[episode.uuid],
+        created_at=now, attributes={'evidence_temporal_version':1}) for person in people]
+    candidate_calls = []
+
+    async def generate(messages, **kwargs):
+        assert kwargs['prompt_name'] == 'dedupe_edges.resolve_edge_batch'
+        cases = json.loads(messages[-1].content)
+        candidate_calls.extend(cases)
+        return {'decisions':[{'edge_id':case['edge_id'], 'duplicate_facts':[],
+            'contradicted_existing_facts':[], 'contradicted_invalidation_candidates':[0]} for case in cases]}
+
+    monkeypatch.setattr(EntityEdge, 'get_between_nodes', AsyncMock(return_value=[]))
+    monkeypatch.setattr(edge_operations, 'search', AsyncMock(return_value=SimpleNamespace(edges=[])))
+    monkeypatch.setattr(edge_operations, 'create_entity_edge_embeddings', AsyncMock())
+    clients = SimpleNamespace(driver=object(), embedder=object(), llm_client=SimpleNamespace(generate_response=generate))
+    resolved, changed, _ = asyncio.run(edge_operations.resolve_extracted_edges(
+        clients, incoming, episode, [company,*people], {}, {}, preserve_existing_attributes=True,
+    )) # asyncio.run
+    assert len(candidate_calls) == 2
+    assert {edge.uuid for edge in resolved} == {edge.uuid for edge in incoming}
+    assert all(edge.invalid_at is None for edge in [*resolved,*changed])
+    assert all(edge.attributes['evidence_conflict_episode_uuids'] == [episode.uuid] for edge in [*resolved,*changed])

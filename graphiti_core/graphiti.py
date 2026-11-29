@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import re
+from contextlib import nullcontext
 from inspect import isawaitable
 from datetime import datetime
 from time import time
@@ -207,7 +208,12 @@ def _coalesce_entity_edge_updates(
             existing_edge.fact_embedding = edge.fact_embedding
 
         # fill absent attributes without allowing a stale copy to replace the preferred values
+        existing_edge.merge_evidence_closures(edge)
         existing_attributes = dict(existing_edge.attributes or {})
+        conflict_sources = 'evidence_conflict_episode_uuids'
+        conflicts = {*existing_attributes.get(conflict_sources, []), *edge.attributes.get(conflict_sources, [])}
+        if conflicts:
+            existing_attributes[conflict_sources] = sorted(conflicts)
 
         for attribute_name, attribute_value in dict(edge.attributes or {}).items():
 
@@ -625,7 +631,7 @@ class Graphiti:
     async def embedding_generation(
         self, generation_id: str, fingerprint: str, dimensions: int, *,
         embedder: EmbedderClient, group_ids: list[str] | None = None, write: bool = False,
-        prepared_ingest: bool = False,
+        prepared_ingest: bool = False, mutation_guard = nullcontext,
     ): # embedding_generation
 
         if self.driver.provider != GraphProvider.NEO4J:
@@ -662,16 +668,17 @@ class Graphiti:
                 if not additions:
                     break
                 updated = sorted(set(groups) | set(group_ids))
-                changed, _, _ = await self.driver.execute_query(
-                    'MATCH (g:GraphEmbeddingGeneration {uuid: $generation, fingerprint: $fingerprint, '
-                    'dimensions: $dimensions, projection_version: 2}) WHERE g.groups_json = $previous '
-                    'AND NOT EXISTS { MATCH (n) WHERE n.group_id IN $additions } '
-                    'AND NOT EXISTS { MATCH ()-[r]->() WHERE r.group_id IN $additions } '
-                    'SET g.groups_json = $updated RETURN g.groups_json AS groups_json',
-                    generation=generation_id, fingerprint=fingerprint, dimensions=dimensions,
-                    previous=owners[0]['groups_json'], additions=additions,
-                    updated=json.dumps(updated, ensure_ascii=False),
-                ) # execute_query
+                async with mutation_guard():
+                    changed, _, _ = await self.driver.execute_query(
+                        'MATCH (g:GraphEmbeddingGeneration {uuid: $generation, fingerprint: $fingerprint, '
+                        'dimensions: $dimensions, projection_version: 2}) WHERE g.groups_json = $previous '
+                        'AND NOT EXISTS { MATCH (n) WHERE n.group_id IN $additions } '
+                        'AND NOT EXISTS { MATCH ()-[r]->() WHERE r.group_id IN $additions } '
+                        'SET g.groups_json = $updated RETURN g.groups_json AS groups_json',
+                        generation=generation_id, fingerprint=fingerprint, dimensions=dimensions,
+                        previous=owners[0]['groups_json'], additions=additions,
+                        updated=json.dumps(updated, ensure_ascii=False),
+                    ) # execute_query
                 if len(changed) == 1:
                     if changed[0]['groups_json'] != json.dumps(updated, ensure_ascii=False):
                         raise ValueError('Graph namespace admission returned an inconsistent acknowledgement')
@@ -730,8 +737,9 @@ class Graphiti:
             yield view
             if write and not view._prepared_generation_complete:
                 # general writes and legacy receipts use the compatibility reconciliation path
-                await view.rebuild_embedding_generation(generation_id, fingerprint, dimensions,
-                    embedder = view.embedder, group_ids = groups)
+                async with mutation_guard():
+                    await view.rebuild_embedding_generation(generation_id, fingerprint, dimensions,
+                        embedder = view.embedder, group_ids = groups)
 
     async def rebuild_embedding_generation(
         self, generation_id: str, fingerprint: str, dimensions: int, *,
@@ -2147,6 +2155,10 @@ class Graphiti:
                             resolved_node.attributes or {}
                         )
 
+                        grounded = extracted_node.attributes.get('evidence_summary_version') == 1
+                        if grounded:
+                            resolved_node.record_extracted_evidence(extracted_node,episode)
+
                         for key, value in extracted_node.attributes.items():
 
                             if key == 'extraction_score':
@@ -2165,7 +2177,7 @@ class Graphiti:
 
                                     resolved_node.attributes[key] = value
 
-                            else:
+                            elif not grounded:
 
                                 resolved_node.attributes[key] = value
 
@@ -2271,9 +2283,37 @@ class Graphiti:
             raise ValueError('Existing Neo4j receipt belongs to a different write')
         return 'committed'
 
+    # fence exact cancelled writes before deleting their already-committed episodes
+    async def fence_cancelled_ingest(self, group_id: str, operations: list[dict[str, str]]) -> None:
+
+        if self.driver.provider != GraphProvider.NEO4J or not group_id or not operations:
+            raise ValueError('A cancelled ingest fence requires an exact Neo4j group and operations')
+        if any(not row['operation'].startswith('graph-episode:')
+               or not re.fullmatch(r'[0-9a-f]{64}', row['source_sha256']) for row in operations):
+            raise ValueError('Cancellation requires atomic graph operation and source receipts')
+        async with self.driver.transaction() as tx:
+            locked = await tx.run(
+                'MERGE (f:GraphIngestFence {scope: $scope}) SET f.lock_token = $token REMOVE f.lock_token',
+                scope=group_id, token=str(uuid4()),
+            ) # tx.run
+            await locked.consume()
+            result = await tx.run(
+                'UNWIND $operations AS row OPTIONAL MATCH (e:Episodic {uuid: row.episode}) '
+                'WITH row, e WHERE e IS NULL OR (e.group_id = $scope AND e.ingest_operation_key = row.operation '
+                'AND e.ingest_source_sha256 = row.source_sha256) '
+                'MERGE (c:GraphCancelledIngest {scope: $scope, operation: row.operation}) '
+                'ON CREATE SET c.episode = row.episode, c.source_sha256 = row.source_sha256 '
+                'WITH row, c WHERE c.episode = row.episode AND c.source_sha256 = row.source_sha256 '
+                'RETURN count(c) AS fenced',
+                scope=group_id, operations=operations,
+            ) # tx.run
+            if (await result.single(strict=True))['fenced'] != len(operations):
+                raise ValueError('An episode or cancellation receipt belongs to a different source')
+
     # finish the selected generation's exact pending work without re-running episode resolution
     async def reconcile_prepared_episode_embeddings(
         self, episode_uuid: str, group_id: str, operation_key: str, source_sha256: str,
+        *, mutation_guard = nullcontext,
     ) -> bool:
 
         if not getattr(self, '_prepared_generation_write', False):
@@ -2352,12 +2392,18 @@ class Graphiti:
             by_kind[kind] = (match, source, ids, values)
 
         # source text and ownership are checked again in the same transaction as vector completion
-        async with self.driver.transaction() as tx:
+        async with mutation_guard(), self.driver.transaction() as tx:
             locked = await tx.run(
                 'MERGE (f:GraphIngestFence {scope: $scope}) SET f.lock_token = $token REMOVE f.lock_token',
                 scope=group_id, token=str(uuid4()),
             ) # locked
             await locked.consume()
+            cancelled = await tx.run(
+                'MATCH (c:GraphCancelledIngest {scope: $scope, operation: $operation}) RETURN count(c) AS count',
+                scope=group_id, operation=operation_key,
+            ) # tx.run
+            if (await cancelled.single(strict=True))['count']:
+                raise ValueError('This graph operation was cancelled before commit')
             receipt = await tx.run(
                 receipt_match + 'WHERE e.ingest_vector_nodes = $nodes AND e.ingest_vector_edges = $edges '
                 'RETURN e.ingest_vectors_complete AS complete',
@@ -2424,6 +2470,12 @@ class Graphiti:
                 scope=episode.group_id, token=str(uuid4()),
             ) # locked
             await locked.consume()
+            cancelled = await tx.run(
+                'MATCH (c:GraphCancelledIngest {scope: $scope, operation: $operation}) RETURN count(c) AS count',
+                scope=episode.group_id, operation=operation_key,
+            ) # tx.run
+            if (await cancelled.single(strict=True))['count']:
+                raise ValueError('This graph operation was cancelled before commit')
             lookup = await tx.run(
                 'MATCH (e:Episodic {uuid: $episode}) '
                 'RETURN e.group_id AS group_id, e.ingest_operation_key AS operation, '

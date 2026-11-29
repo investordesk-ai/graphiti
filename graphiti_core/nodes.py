@@ -504,6 +504,51 @@ class EntityNode(Node):
         default={}, description='Additional attributes of the node. Dependent on node labels'
     )
 
+    # retain dated source assertions while keeping the current projection safe from historical backfills
+    def record_extracted_evidence(self, source: 'EntityNode', episode: EpisodicNode) -> None:
+        stored = self.attributes.get('evidence_attribute_history')
+        journal = json.loads(stored) if stored is not None else {'current':{},'assertions':{}}
+        current,assertions = journal['current'],journal['assertions']
+        observed = source.attributes.get('evidence_observed_on')
+        properties = {
+            key:value for key,value in source.attributes.items()
+            if not key.startswith('evidence_') and key != 'extraction_score'
+        }
+        properties['$summary'] = source.summary
+
+        for key,value in properties.items():
+            if value is None:
+                continue
+            assertion = {
+                'episode_uuid':episode.uuid,'known_at':episode.created_at.isoformat(),
+                'observed_at':observed,'value':value,
+            }
+            history = assertions.setdefault(key,[])
+            existing = self.summary if key == '$summary' else self.attributes.get(key)
+            previous = current.get(key)
+            if previous is None and existing is not None and existing != value and not history:
+                history.append({'episode_uuid':None,'known_at':None,'observed_at':None,'value':existing})
+            if assertion not in history:
+                history.append(assertion)
+            previous_date = previous['observed_at'] if previous is not None else None
+            should_update = (
+                existing is None
+                or (key == '$summary' and self.attributes.get('evidence_summary_version') != 1)
+                or (previous is None and existing == value)
+                or (previous is not None and observed is not None
+                    and (previous_date is None or observed > previous_date))
+            )
+            if should_update:
+                current[key] = assertion
+                if key == '$summary':
+                    self.summary = value
+                else:
+                    self.attributes[key] = value
+
+        self.attributes['evidence_summary_version'] = 1
+        self.attributes['evidence_attribute_history'] = json.dumps(journal,sort_keys=True,ensure_ascii=False,
+                                                                 allow_nan=False)
+
     async def generate_name_embedding(self, embedder: EmbedderClient):
         start = time()
         text = self.name.replace('\n', ' ')

@@ -954,3 +954,33 @@ async def test_validated_summary_checkpoint_is_reused_only_for_the_same_prompt()
         assert item.summary == 'Source-backed summary.'
     assert client.generate_response.await_count == 2
     assert len(client.results) == 2
+
+# newly ingested historical evidence is retained without overwriting a current sourced projection
+def test_observed_attribute_history_preserves_newer_summary_and_properties():
+
+    import json
+    from datetime import datetime, timezone
+
+    known = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    def episode(identifier, date):
+        return EpisodicNode(uuid=identifier, name='report', group_id='scope', source=EpisodeType.text,
+            source_description='sourced', content='evidence', created_at=known, valid_at=date)
+    current = EntityNode(name='Person', group_id='scope')
+    for identifier, year, role in [
+        ('newer-source', 2025, 'Chief Executive'), ('historical-source', 2020, 'Director'),
+        ('later-source', 2026, 'Chair'),
+    ]:
+        known_day = datetime(year, 3, 1, tzinfo=timezone.utc)
+        incoming = EntityNode(name='Person', group_id='scope', summary=f'Source says {role}', attributes={
+            'role':role, 'evidence_observed_on':known_day.isoformat(),
+        }) # incoming
+        current.record_extracted_evidence(incoming, episode(identifier, known_day))
+        if year == 2020:
+            assert current.summary == 'Source says Chief Executive'
+            assert current.attributes['role'] == 'Chief Executive'
+    history = json.loads(current.attributes['evidence_attribute_history'])
+    assert current.summary == 'Source says Chair'
+    assert history['current']['role']['value'] == 'Chair'
+    assert [row['episode_uuid'] for row in history['assertions']['role']] == [
+        'newer-source','historical-source','later-source',
+    ]

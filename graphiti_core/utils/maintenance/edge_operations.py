@@ -383,7 +383,7 @@ async def resolve_extracted_edges(
         - new_edges: Only edges that are new to the graph (not duplicates of existing edges)
     """
     # Fast path: deduplicate exact matches within the extracted edges before parallel processing
-    seen: dict[tuple[str, str, str, str], EntityEdge] = {}
+    seen: dict[tuple, EntityEdge] = {}
     deduplicated_edges: list[EntityEdge] = []
 
     for edge in extracted_edges:
@@ -393,6 +393,8 @@ async def resolve_extracted_edges(
             edge.name,
             _normalize_string_exact(edge.fact),
         )
+        if edge.attributes.get('evidence_temporal_version') == 1:
+            key = (edge.source_node_uuid, edge.target_node_uuid, edge.name, edge.fact, edge.valid_at, edge.invalid_at)
         if key not in seen:
             seen[key] = edge
             deduplicated_edges.append(edge)
@@ -539,10 +541,6 @@ async def resolve_extracted_edges(
         strict=True,
     ):
 
-        normalised_extracted_fact = _normalize_string_exact(
-            extracted_edge.fact
-        ) # normalised_extracted_fact
-
         related_edge_uuids = set()
 
         for related_edge in related_edges:
@@ -550,14 +548,7 @@ async def resolve_extracted_edges(
 
         for valid_edge in valid_edges:
 
-            exact_match = (
-                valid_edge.source_node_uuid == extracted_edge.source_node_uuid
-                and valid_edge.target_node_uuid == extracted_edge.target_node_uuid
-                and valid_edge.name == extracted_edge.name
-                and _normalize_string_exact(valid_edge.fact) == normalised_extracted_fact
-            ) # exact_match
-
-            if not exact_match:
+            if not _is_exact_edge_match(extracted_edge,valid_edge):
                 continue
 
             # inject the exact match only when semantic ranking did not already return it
@@ -595,6 +586,24 @@ async def resolve_extracted_edges(
             # a disjoint observation period settles these attachment candidates without a model decision
             continue
         edge_invalidation_candidates[position] = deduplicated
+
+    # compare competing assertions from this source before either is persisted
+    siblings: dict[tuple[str, str, str], list[EntityEdge]] = {}
+    for edge in extracted_edges:
+        if edge.attributes.get('evidence_temporal_version') == 1:
+            siblings.setdefault(('source', edge.source_node_uuid, edge.name), []).append(edge)
+            siblings.setdefault(('target', edge.target_node_uuid, edge.name), []).append(edge)
+    for position, edge in enumerate(extracted_edges):
+        if edge.attributes.get('evidence_temporal_version') != 1:
+            continue
+        known = {candidate.uuid for candidate in [*related_edges_lists[position], *edge_invalidation_candidates[position]]}
+        for key in (('source', edge.source_node_uuid, edge.name), ('target', edge.target_node_uuid, edge.name)):
+            for candidate in siblings.get(key, []):
+                if (candidate.uuid == edge.uuid or candidate.uuid in known or _is_exact_edge_match(edge, candidate)
+                    or _financial_attachments_are_independent(edge, [candidate])):
+                    continue
+                edge_invalidation_candidates[position].append(candidate.model_copy(deep=True))
+                known.add(candidate.uuid)
 
     logger.debug(
         f'Related edges: {[e.uuid for edges_lst in related_edges_lists for e in edges_lst]}'
@@ -871,7 +880,8 @@ async def _extract_edge_timestamps(
     (e.g., from the extraction prompt in the separate-extraction path) or if
     no reference time is available.
     """
-    if edge.valid_at is not None or edge.invalid_at is not None:
+    if (edge.valid_at is not None or edge.invalid_at is not None
+            or edge.attributes.get('evidence_temporal_version') == 1):
         return
 
     if episode is None or episode.valid_at is None:
@@ -1121,6 +1131,7 @@ async def _extract_edge_timestamps_batch(
         edge
         for edge in edges
         if edge.valid_at is None and edge.invalid_at is None
+        and edge.attributes.get('evidence_temporal_version') != 1
     ]
 
     if not missing_edges:
@@ -1446,9 +1457,79 @@ def _is_exact_edge_match(extracted: EntityEdge, candidate: EntityEdge) -> bool:
         candidate.source_node_uuid == extracted.source_node_uuid
         and candidate.target_node_uuid == extracted.target_node_uuid
         and candidate.name == extracted.name
-        and _normalize_string_exact(candidate.fact) == _normalize_string_exact(extracted.fact)
+        and (candidate.fact == extracted.fact if extracted.attributes.get('evidence_temporal_version') == 1
+             else _normalize_string_exact(candidate.fact) == _normalize_string_exact(extracted.fact))
+        and _compatible_evidence_intervals(extracted,candidate)
     ) # return
 
+# a semantic duplicate must preserve the independently established effective interval
+def _compatible_evidence_intervals(extracted: EntityEdge, candidate: EntityEdge) -> bool:
+    left = extracted.attributes.get('evidence_temporal_version')
+    right = candidate.attributes.get('evidence_temporal_version')
+    if left != 1 and right != 1:
+        return True
+    return (left == right
+            and ensure_utc(extracted.valid_at) == ensure_utc(candidate.valid_at)
+            and ensure_utc(extracted.invalid_at) == ensure_utc(candidate.invalid_at))
+
+
+# prove a specifically named replacement in the same clause as its effective date
+def _source_replaces_earlier_assertion(later: EntityEdge, earlier: EntityEdge) -> bool:
+    if later.name != earlier.name:
+        return False
+    if later.source_node_uuid == earlier.source_node_uuid and later.target_node_uuid != earlier.target_node_uuid:
+        position = 1
+    elif later.target_node_uuid == earlier.target_node_uuid and later.source_node_uuid != earlier.source_node_uuid:
+        position = 0
+    else:
+        return False
+    recent_names = later.attributes.get('evidence_relation_names')
+    earlier_names = earlier.attributes.get('evidence_relation_names')
+    clause = later.attributes.get('evidence_relation_clause')
+    if not (isinstance(recent_names, list) and len(recent_names) == 2
+            and isinstance(earlier_names, list) and len(earlier_names) == 2 and isinstance(clause, str)):
+        return False
+    new_name = recent_names[position]
+    old_name = earlier_names[position]
+    if not isinstance(new_name, str) or not isinstance(old_name, str) or new_name.casefold() == old_name.casefold():
+        return False
+    if not new_name.strip() or not old_name.strip():
+        return False
+    pattern = rf'(?<!\w){re.escape(new_name)}\s+(?:replaced|succeeded|took over from)\s+{re.escape(old_name)}(?!\w)'
+    if re.search(r'\b(?:not|never|whether|might|could|would|proposed|expected|rumoured)\b', clause, re.IGNORECASE):
+        return False
+    return re.search(pattern, clause, re.IGNORECASE) is not None
+
+# persist source-attributed transitions without changing the original fact's proven interval
+def _reconcile_evidence_contradictions(
+    resolved: EntityEdge, candidates: list[EntityEdge], episode: EpisodicNode | None,
+) -> list[EntityEdge]:
+    changed = []
+    start = ensure_utc(resolved.valid_at)
+    end = ensure_utc(resolved.invalid_at)
+    for candidate in candidates:
+        if candidate.uuid == resolved.uuid or candidate.attributes.get('evidence_temporal_version') != 1:
+            continue
+        other_start = ensure_utc(candidate.valid_at)
+        other_end = ensure_utc(candidate.invalid_at)
+        if ((start is not None and other_end is not None and other_end <= start)
+            or (other_start is not None and end is not None and end <= other_start)):
+            continue
+        if (start is not None and other_start is not None and start > other_start and episode is not None
+                and _source_replaces_earlier_assertion(resolved, candidate)):
+            candidate.record_evidence_closure(episode.uuid, start)
+            changed.append(candidate)
+        elif (start is not None and other_start is not None and other_start > start
+                and _source_replaces_earlier_assertion(candidate, resolved)):
+            for source in candidate.episodes:
+                resolved.record_evidence_closure(source, other_start)
+        elif episode is not None and episode.uuid in candidate.episodes:
+            # overlapping or undated rival assertions in one source remain separate and visibly disputed
+            for assertion in (resolved, candidate):
+                sources = assertion.attributes.get('evidence_conflict_episode_uuids', [])
+                assertion.attributes['evidence_conflict_episode_uuids'] = sorted({*sources, episode.uuid})
+            changed.append(candidate)
+    return changed
 
 # batch inference while retaining the existing fast paths and per-edge validation
 async def _batch_edge_decisions(llm_client, extracted_edges, related_lists, existing_lists) -> dict:
@@ -1662,22 +1743,15 @@ async def resolve_extracted_edge(
 
         return extracted_edge, [], []
 
-    # Fast path: if the relation type, fact text and endpoints already exist verbatim, reuse the matching edge.
-    for edge in related_edges:
-        if _is_exact_edge_match(extracted_edge, edge):
-            resolved = edge
-
-            if preserve_existing_attributes:
-
-                resolved.attributes = {
-                    **dict(resolved.attributes or {}),
-                    **dict(extracted_edge.attributes or {}),
-                }
-
-            if episode is not None and episode.uuid not in resolved.episodes:
-                resolved.episodes.append(episode.uuid)
-
-            return resolved, [], []
+    # exact persisted copies keep their identity even when another source assertion needs a decision
+    exact_match = next((edge for edge in related_edges if _is_exact_edge_match(extracted_edge, edge)), None)
+    if exact_match is not None:
+        if preserve_existing_attributes:
+            exact_match.attributes = {**exact_match.attributes, **extracted_edge.attributes}
+        if episode is not None and episode.uuid not in exact_match.episodes:
+            exact_match.episodes.append(episode.uuid)
+        if extracted_edge.attributes.get('evidence_temporal_version') != 1 or not existing_edges:
+            return exact_match, [], []
 
     start = time()
 
@@ -1823,7 +1897,10 @@ async def resolve_extracted_edge(
     # duplicate indexes may only address the independently indexed EXISTING FACTS collection
     for duplicate_fact_id in duplicate_facts:
 
-        if 0 <= duplicate_fact_id < len(related_edges):
+        if (0 <= duplicate_fact_id < len(related_edges)
+            and (extracted_edge.attributes.get('evidence_temporal_version') != 1
+                or _is_exact_edge_match(extracted_edge,related_edges[duplicate_fact_id]))
+            and _compatible_evidence_intervals(extracted_edge,related_edges[duplicate_fact_id])):
             duplicate_fact_ids.append(duplicate_fact_id)
 
         else:
@@ -1836,7 +1913,7 @@ async def resolve_extracted_edge(
             f"{invalid_duplicates} after repair; EXISTING FACTS count={len(related_edges)}"
         )
 
-    resolved_edge = extracted_edge
+    resolved_edge = exact_match or extracted_edge
 
     for duplicate_fact_id in duplicate_fact_ids:
 
@@ -1951,6 +2028,10 @@ async def resolve_extracted_edge(
     )
 
     now = utc_now()
+
+    if resolved_edge.attributes.get('evidence_temporal_version') == 1:
+        attributed = _reconcile_evidence_contradictions(resolved_edge,invalidation_candidates,episode)
+        return resolved_edge,attributed,[related_edges[idx] for idx in duplicate_fact_ids]
 
     if resolved_edge.invalid_at and not resolved_edge.expired_at:
         resolved_edge.expired_at = now

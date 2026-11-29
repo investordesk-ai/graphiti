@@ -314,3 +314,80 @@ async def test_write_cannot_adopt_populated_namespace(scenario):
         async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3,
             embedder = scenario.target, group_ids = [group], write = True): # async with
             pytest.fail('Populated namespaces require their own verified source rebuild')
+
+
+# the same Neo4j fence serialises cancellation with both canonical commit and pending vector completion
+async def test_cancelled_receipt_blocks_late_canonical_and_vector_commit(scenario):
+
+    await rebuild(scenario)
+    moment = datetime(2026, 1, 12, tzinfo=timezone.utc)
+    episode = EpisodicNode(name='Cancelled source', group_id=scenario.group, source=EpisodeType.text,
+                          source_description='Fixture', content='Exact input', valid_at=moment, created_at=moment)
+    pending = AddEpisodeResults(episode=episode, nodes=[], edges=[], episodic_edges=[],
+                                communities=[], community_edges=[])
+    cancelled = f'graph-episode:{uuid4()}:{episode.uuid}'
+    receipt = {'operation':cancelled,'episode':episode.uuid,'source_sha256':'b'*64}
+    async with scenario.graph.embedding_generation(scenario.identifier,'a'*64,3,embedder=scenario.target,
+                                             write=True,prepared_ingest=True) as graph:
+        await graph.fence_cancelled_ingest(scenario.group,[receipt])
+        await graph.fence_cancelled_ingest(scenario.group,[receipt])
+        with pytest.raises(ValueError,match='cancelled before commit'):
+            await graph.commit_prepared_episode(pending,saga='cancelled',previous_episode_uuid=None,
+                                                operation_key=cancelled,source_sha256='b'*64)
+        assert await graph.prepared_episode_state(episode.uuid,scenario.group,'cancelled',None,
+                                                  cancelled,'b'*64) == 'absent'
+
+        committed = f'graph-episode:{uuid4()}:{episode.uuid}'
+        await graph.commit_prepared_episode(pending,saga='cancelled',previous_episode_uuid=None,
+                                            operation_key=committed,source_sha256='c'*64)
+        await graph.fence_cancelled_ingest(scenario.group,[
+            {'operation':committed,'episode':episode.uuid,'source_sha256':'c'*64},
+        ])
+        with pytest.raises(ValueError,match='cancelled before commit'):
+            await graph.reconcile_prepared_episode_embeddings(episode.uuid,scenario.group,committed,'c'*64)
+
+# provider work for the exact receipt precedes admission, and a complete replay acquires no new write guard
+async def test_prepared_vector_inference_precedes_the_mutation_guard(scenario):
+
+    await rebuild(scenario)
+    episode = EpisodicNode(name='Updated source', group_id=scenario.group, source=EpisodeType.text,
+                          source_description='Fixture report', content='A owns another share of B',
+                          valid_at=datetime(2026, 1, 2, tzinfo=timezone.utc))
+    edge = scenario.edge.model_copy(update={
+        'fact': episode.content, 'episodes': [episode.uuid], 'fact_embedding': [1.0, 0.0],
+    }) # edge
+    prepared = AddEpisodeResults(episode=episode, nodes=[], edges=[edge], episodic_edges=[],
+                                 communities=[], community_edges=[])
+    operation, source = 'guarded-operation', 'd' * 64
+    events = []
+
+    async def embed(texts):
+        assert events == []
+        events.append('embedded')
+        return [[0.1, 0.2, 0.3] for text in texts]
+
+    @asynccontextmanager
+    async def guard():
+        assert events == ['embedded']
+        events.append('guard-acquired')
+        try:
+            yield
+        finally:
+            events.append('guard-released')
+
+    scenario.target.create_batch.side_effect = embed
+    options = {'embedder': scenario.target, 'group_ids': [scenario.group], 'write': True, 'prepared_ingest': True}
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **options) as selected:
+        await selected.commit_prepared_episode(prepared, saga='report', previous_episode_uuid=None,
+                                               operation_key=operation, source_sha256=source)
+        assert await selected.reconcile_prepared_episode_embeddings(
+            episode.uuid, scenario.group, operation, source, mutation_guard=guard,
+        ) # reconcile_prepared_episode_embeddings
+        assert events == ['embedded', 'guard-acquired', 'guard-released']
+        assert list(await generation_embeddings(scenario.driver, 'edge', [edge.uuid])) == [edge.uuid]
+
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **options) as selected:
+        assert await selected.reconcile_prepared_episode_embeddings(
+            episode.uuid, scenario.group, operation, source, mutation_guard=guard,
+        ) # reconcile_prepared_episode_embeddings
+    assert events == ['embedded', 'guard-acquired', 'guard-released']

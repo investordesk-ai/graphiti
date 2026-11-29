@@ -67,6 +67,7 @@ class SearchFilters(BaseModel):
     # next two lines added by David Williamson 2026-09-01
     episode_uuids          : list[str] | None = Field(default=None)
     episode_created_at_lte : datetime | None = Field(default=None)
+    evidence_as_of: datetime | None = Field(default=None)
     property_filters: list[PropertyFilter] | None = Field(default=None)
 
     @field_validator('node_labels')
@@ -154,7 +155,7 @@ def edge_search_filter_query_constructor(
                 'EXISTS { '
                 'MATCH (episode:Episodic) '
                 'WHERE episode.uuid IN coalesce(e.episodes, []) '
-                'AND episode.uuid IN $episode_uuids '
+                'AND episode.group_id = e.group_id AND episode.uuid IN $episode_uuids '
                 'AND episode.created_at <= $episode_created_at_lte '
                 '}'
             )
@@ -169,6 +170,27 @@ def edge_search_filter_query_constructor(
     elif filters.episode_created_at_lte is not None:
 
         raise ValueError('episode_created_at_lte requires episode_uuids')
+
+    if filters.evidence_as_of is not None:
+        if (provider != GraphProvider.NEO4J or filters.episode_uuids is None
+            or filters.episode_created_at_lte is None):
+            raise ValueError('Evidence-time filtering requires explicit authorised Neo4j episodes and a knowledge cutoff')
+        # old inferred dates cannot limit a current caller's access without a recorded closing source
+        filter_queries.append(
+            '(coalesce(e.evidence_temporal_version,0) <> 1 OR ('
+            '(e.valid_at IS NULL OR e.valid_at <= $evidence_as_of) AND '
+            '(e.invalid_at IS NULL OR e.invalid_at > $evidence_as_of) AND '
+            'NOT EXISTS { '
+            'UNWIND range(0, size(coalesce(e.evidence_closure_episode_uuids,[]))-1) AS position '
+            'WITH e, e.evidence_closure_episode_uuids[position] AS closure_source, '
+            'e.evidence_closure_effective_millis[position] AS closure_time '
+            'MATCH (closing:Episodic {uuid: closure_source}) '
+            'WHERE closing.group_id = e.group_id AND closing.uuid IN $episode_uuids '
+            'AND closing.created_at <= $episode_created_at_lte '
+            'AND datetime({epochMillis:closure_time}) <= $evidence_as_of '
+            '}))'
+        ) # append
+        filter_params['evidence_as_of'] = filters.evidence_as_of
 
     if filters.node_labels is not None:
         # Defense-in-depth for model_construct()/other validation bypasses.

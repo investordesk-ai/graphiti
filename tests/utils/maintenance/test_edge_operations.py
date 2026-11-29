@@ -881,3 +881,56 @@ async def test_resolve_extracted_edge_overcap_attribute_preserves_prior(monkeypa
     assert resolved.attributes['is_current'] == 'true'
     assert dupes == []
     assert invalidated == []
+
+# overlapping reports preserve both facts; only a dated source that names a replacement closes the earlier one
+@pytest.mark.parametrize('clause,replaces', [
+    ('Acme confirms Beth replaced Alice effective from 1 January 2025.', True),
+    ('Acme says Beth joined effective from 1 January 2025.', False),
+    ('It is not true that Beth replaced Alice effective from 1 January 2025.', False),
+])
+@pytest.mark.asyncio
+async def test_dated_named_replacement_has_its_own_citation(clause, replaces):
+
+    from datetime import datetime, timezone
+    from unittest.mock import AsyncMock, Mock
+    from graphiti_core.llm_client import LLMClient
+    from graphiti_core.nodes import EpisodeType, EpisodicNode
+    from graphiti_core.utils.maintenance.edge_operations import resolve_extracted_edge
+
+    day_old = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    day_new = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    older = EntityEdge(uuid='old', source_node_uuid='alice', target_node_uuid='acme',
+        name='EXECUTIVE_OF', fact='Alice works at Acme.', group_id='group', created_at=day_old,
+        valid_at=day_old, episodes=['old-report'], attributes={
+            'evidence_temporal_version':1, 'evidence_relation_names':['Alice','Acme'],
+        }) # older
+    recent = EntityEdge(uuid='new', source_node_uuid='beth', target_node_uuid='acme',
+        name='EXECUTIVE_OF', fact=clause, group_id='group', created_at=day_new,
+        valid_at=day_new, episodes=['new-report'], attributes={
+            'evidence_temporal_version':1, 'evidence_relation_names':['Beth','Acme'],
+            'evidence_relation_clause':clause,
+        }) # recent
+    episode = EpisodicNode(uuid='new-report', name='New report', group_id='group', source=EpisodeType.text,
+        source_description='Source', content=clause, valid_at=day_new, created_at=day_new)
+    model = Mock(spec=LLMClient)
+    model.generate_response = AsyncMock(return_value={'duplicate_facts':[],'contradicted_existing_facts':[],
+                                                      'contradicted_invalidation_candidates':[0]})
+    resolved, changed, _ = await resolve_extracted_edge(model, recent, [], [older], episode,
+                                                       preserve_existing_attributes=True)
+    assert resolved.uuid == recent.uuid
+    assert older.invalid_at is None and older.expired_at is None
+    assert older.evidence_closures() == ([('new-report', int(day_new.timestamp()*1000))] if replaces else [])
+    assert bool(changed) is replaces
+
+# repeated text is an exact duplicate only when its independently supported interval is the same
+def test_same_fact_in_two_periods_keeps_its_separate_assertions():
+
+    from graphiti_core.utils.maintenance.edge_operations import _is_exact_edge_match
+
+    date = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    existing = EntityEdge(name='BOARD_MEMBER_OF', fact='A served on the board of B.',
+        source_node_uuid='person', target_node_uuid='company', group_id='group', created_at=date, valid_at=date,
+        attributes={'evidence_temporal_version':1})
+    assert _is_exact_edge_match(existing, existing.model_copy(deep=True))
+    assert not _is_exact_edge_match(existing, existing.model_copy(update={'valid_at':date-timedelta(days=365)}))
+    assert not _is_exact_edge_match(existing, existing.model_copy(update={'fact':existing.fact.upper()}))
