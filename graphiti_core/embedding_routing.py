@@ -1,9 +1,11 @@
 """Task-local Neo4j embedding generations; canonical source data remains owned by Graphiti."""
 
+import json
 import math
 from contextvars import ContextVar
 from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from uuid import UUID
 
 from graphiti_core.driver.driver import GraphProvider
@@ -87,6 +89,19 @@ def validate_generation_vector(driver, vector):
     length = math.sqrt(sum(value * value for value in scaled))
     return [value / length for value in scaled]
 
+# use the same source projection and fingerprint for incremental writes and full verification
+def generation_source_snapshot(row, kind):
+
+    uuid, text, group = row['uuid'], row['text'], row['group_id']
+    if not isinstance(uuid, str) or not uuid or not isinstance(text, str) or not text.strip():
+        raise ValueError(f'Graph {kind} source {uuid!r} has no complete identity and embedding text')
+    if group is not None and not isinstance(group, str):
+        raise ValueError(f'Graph {kind} source {uuid!r} has an invalid group identity')
+    projected = text.replace('\n', ' ') if kind == 'community' else text
+    document = {'kind': kind, 'uuid': uuid, 'group_id': group, 'text': text, 'projected': projected}
+    encoded = json.dumps(document, sort_keys = True, ensure_ascii = False, allow_nan = False)
+    return projected, sha256(encoded.encode('utf-8')).hexdigest()
+
 # each query joins its isolated vectors to current canonical sources; stale or deleted sources cannot leak through
 # this seam is shared by cosine retrieval and MMR vector loading, including the legacy search entry points
 def generation_vector_query(driver, kind, alias):
@@ -115,13 +130,28 @@ async def generation_embeddings(driver, kind, uuids):
                'edge': ('MATCH (:Entity)-[e:RELATES_TO]->(:Entity)', 'e'),
                'community': ('MATCH (c:Community)', 'c')}
     match, alias = sources[kind]
-    vectors, params = generation_vector_query(driver, kind, alias)
+    if not uuids:
+        return {}
+
+    # anchor each lookup on the generation vector's unique UUID before joining the canonical source
+    source = f'{alias}.fact' if kind == 'edge' else f'{alias}.name'
+    keys = [{'source_uuid': uuid, 'vector_uuid': f'{route.generation_id}:{kind}:{uuid}'}
+            for uuid in dict.fromkeys(uuids)]
     groups = generation_group_ids(driver, None)
-    query = (match + f' WHERE {alias}.uuid IN $uuids '
-             f'AND ($embedding_groups IS NULL OR {alias}.group_id IN $embedding_groups) '
-             + vectors + f'RETURN {alias}.uuid AS uuid, v.embedding AS embedding')
-    rows, _, _ = await driver.execute_query(query, uuids = uuids, embedding_groups = groups,
-                                            routing_ = 'r', **params)
+    query = (
+        'UNWIND $keys AS key MATCH (v:GraphEmbedding {uuid: key.vector_uuid}) '
+        'USING INDEX v:GraphEmbedding(uuid) '
+        'WHERE v.generation = $generation AND v.kind = $kind AND v.source_uuid = key.source_uuid '
+        'AND size(v.embedding) = $dimensions '
+        'WITH key, v ' + match + f' WHERE {alias}.uuid = key.source_uuid '
+        f'AND ($groups IS NULL OR {alias}.group_id IN $groups) '
+        f'AND ((v.group_id IS NULL AND {alias}.group_id IS NULL) OR v.group_id = {alias}.group_id) '
+        f'AND v.source_text = {source} RETURN {alias}.uuid AS uuid, v.embedding AS embedding'
+    ) # query
+    rows, _, _ = await driver.execute_query(
+        query, keys = keys, groups = groups, generation = route.generation_id, kind = kind,
+        dimensions = route.dimensions, routing_ = 'r',
+    ) # execute_query
     result = {}
     for row in rows:
         if row['uuid'] in result:

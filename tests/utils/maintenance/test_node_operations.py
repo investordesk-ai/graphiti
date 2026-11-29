@@ -926,3 +926,31 @@ async def test_batch_summaries_calls_llm_for_long_summary():
     # LLM should have been called to condense the long summary
     llm_client.generate_response.assert_awaited_once()
     assert node.summary == 'Condensed summary'
+
+
+@pytest.mark.asyncio
+async def test_validated_summary_checkpoint_is_reused_only_for_the_same_prompt():
+    class Client:
+        def __init__(self):
+            self.results = []
+            self.generate_response = AsyncMock(
+                return_value={'summaries': [{'entity_id': 0, 'summary': 'Source-backed summary.'}]}
+            )
+
+        async def checkpoint_graph_response(self, identity, result=None):
+            if result is not None:
+                self.results.append((identity, result))
+                return result
+            return next((value for key, value in self.results if key == identity), None)
+
+    client = Client()
+    episode = _make_episode()
+    node = EntityNode(name='Test Node', group_id='group', labels=['Entity'], summary='Test Node')
+    changed = node.model_copy(update={'name': 'Different entity', 'summary': 'Different entity'})
+    for item in (node.model_copy(), node.model_copy(), changed):
+        await _extract_entity_summaries_batch(
+            client, [item], episode=episode, previous_episodes=[], should_summarize_node=None, edges_by_node={},
+        )
+        assert item.summary == 'Source-backed summary.'
+    assert client.generate_response.await_count == 2
+    assert len(client.results) == 2

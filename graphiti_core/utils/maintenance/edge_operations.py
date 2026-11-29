@@ -1455,12 +1455,15 @@ async def _batch_edge_decisions(llm_client, extracted_edges, related_lists, exis
 
     decisions = {}
     pending = []
+    candidates = {}
+    checkpoint = getattr(type(llm_client), 'checkpoint_graph_response', None)
 
     for edge, related, existing in zip(extracted_edges, related_lists, existing_lists, strict = True):
         if not related and not existing:
             continue
 
         if not any(_is_exact_edge_match(edge, candidate) for candidate in related):
+            candidates[edge.uuid] = (related, existing)
             pending.append({
                 "edge_id": edge.uuid,
                 "context": _edge_resolution_context(edge, related, existing),
@@ -1515,14 +1518,23 @@ async def _batch_edge_decisions(llm_client, extracted_edges, related_lists, exis
             decisions = (list[decision_model], Field(..., max_length = len(items))),
         ) # create_model
 
+        identity, response = None, None
+        if checkpoint is not None:
+            identity = {'version': 1, 'prompt': 'dedupe_edges.resolve_edge_batch',
+                        'messages': [message.model_dump(mode='json') for message in messages],
+                        'candidates': [[item['edge_id'], [[edge.uuid for edge in series]
+                                        for series in candidates[item['edge_id']]]] for item in items],
+                        'schema': batch_model.model_json_schema()}
+            response = await checkpoint(llm_client, identity)
         try:
-            response = await llm_client.generate_response(
-                messages,
-                response_model = batch_model,
-                model_size = ModelSize.small,
-                prompt_name = "dedupe_edges.resolve_edge_batch",
-                max_tokens = 4096,
-            ) # generate_response
+            if response is None:
+                response = await llm_client.generate_response(
+                    messages,
+                    response_model = batch_model,
+                    model_size = ModelSize.small,
+                    prompt_name = "dedupe_edges.resolve_edge_batch",
+                    max_tokens = 4096,
+                ) # generate_response
             if not isinstance(response, dict) or not isinstance(response.get('decisions'), list):
                 raise ValueError('Edge decisions must be an identified list')
             raw_decisions = response['decisions']
@@ -1556,6 +1568,7 @@ async def _batch_edge_decisions(llm_client, extracted_edges, related_lists, exis
                 counts[edge_id] = counts.get(edge_id, 0) + 1
 
         validated_count = 0
+        validated_for_checkpoint = []
         for raw_decision in raw_decisions:
             if not isinstance(raw_decision, dict) or not isinstance(raw_decision.get('edge_id'), str):
                 continue
@@ -1571,6 +1584,11 @@ async def _batch_edge_decisions(llm_client, extracted_edges, related_lists, exis
                     continue
                 decisions[edge_id] = validated.model_dump(exclude = {"edge_id"})
                 validated_count += 1
+                if checkpoint is not None and not _validate_edge_resolution_response(validated, *candidates[edge_id]):
+                    validated_for_checkpoint.append(validated.model_dump(mode='json'))
+
+        if checkpoint is not None and len(validated_for_checkpoint) == len(items):
+            await checkpoint(llm_client, identity, {'decisions': validated_for_checkpoint})
 
         logger.info(
             f"[BATCH_EDGE_DECISIONS] Validated {validated_count} decisions for {len(items)} edges"
@@ -1685,6 +1703,18 @@ async def resolve_extracted_edge(
 
     # validate the small-model decision, then escalate only this edge to the main model
     llm_response = resolution_response
+    messages = prompt_library.dedupe_edges.resolve_edge(context)
+    checkpoint = getattr(type(llm_client), 'checkpoint_graph_response', None)
+    identity = None
+    if checkpoint is not None:
+        identity = {'version': 1, 'prompt': 'dedupe_edges.resolve_edge',
+                    'messages': [message.model_dump(mode='json') for message in messages],
+                    'edge': extracted_edge.uuid, 'related': [edge.uuid for edge in related_edges],
+                    'existing': [edge.uuid for edge in existing_edges],
+                    'input_decision': resolution_response, 'schema': EdgeDuplicate.model_json_schema()}
+        saved = await checkpoint(llm_client, identity)
+        if saved is not None:
+            llm_response = saved
     repaired_response = None
     response_object = None
     model_diagnostics = {}
@@ -1692,7 +1722,7 @@ async def resolve_extracted_edge(
     try:
         if llm_response is None:
             llm_response = await llm_client.generate_response(
-                prompt_library.dedupe_edges.resolve_edge(context),
+                messages,
                 response_model = EdgeDuplicate, model_size = ModelSize.small,
                 prompt_name = 'dedupe_edges.resolve_edge',
             ) # generate_response
@@ -1779,6 +1809,9 @@ async def resolve_extracted_edge(
                     'filtered_response': filtered, 'validation_errors': validation_errors,
                 }}, # extra
             ) # logger.warning
+
+    if checkpoint is not None and not validation_errors:
+        await checkpoint(llm_client, identity, response_object.model_dump(mode='json'))
 
     duplicate_facts                    = response_object.duplicate_facts
     contradicted_existing_facts        = response_object.contradicted_existing_facts

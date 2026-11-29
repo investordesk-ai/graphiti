@@ -645,14 +645,31 @@ async def _resolve_with_llm(
     }
 
     validated = {}
+    messages = prompt_library.dedupe_nodes.nodes(context)
+    checkpoint = getattr(type(llm_client), 'checkpoint_graph_response', None)
+    identity = None
     llm_response = None
+    if checkpoint is not None:
+        identity = {'version': 1, 'prompt': 'dedupe_nodes.nodes',
+                    'messages': [message.model_dump(mode='json') for message in messages],
+                    'inputs': [node.uuid for node in llm_extracted_nodes],
+                    'candidates': [node.uuid for node in indexes.existing_nodes],
+                    'schema': NodeResolutions.model_json_schema()}
+        llm_response = await checkpoint(llm_client, identity)
+        if llm_response is not None:
+            validated, errors = _validate_node_resolution_response(
+                llm_response, len(state.unresolved_indices), len(indexes.existing_nodes),
+            )
+            if errors:
+                llm_response = None
     model_diagnostics = {}
     validation_errors = []
     try:
-        llm_response = await llm_client.generate_response(
-            prompt_library.dedupe_nodes.nodes(context), response_model = NodeResolutions,
-            model_size = ModelSize.small, prompt_name = 'dedupe_nodes.nodes',
-        ) # generate_response
+        if llm_response is None:
+            llm_response = await llm_client.generate_response(
+                messages, response_model = NodeResolutions, model_size = ModelSize.small,
+                prompt_name = 'dedupe_nodes.nodes',
+            ) # generate_response
         validated, validation_errors = _validate_node_resolution_response(
             llm_response, len(state.unresolved_indices), len(indexes.existing_nodes),
         ) # _validate_node_resolution_response
@@ -666,6 +683,7 @@ async def _resolve_with_llm(
         validation_errors = [f'{type(error).__name__}: {error}']
 
     # valid small-model peers survive; only unresolved individual nodes use the main model
+    source_retained_without_validation = False
     for relative_id, original_index in enumerate(state.unresolved_indices):
         if relative_id in validated:
             continue
@@ -728,6 +746,7 @@ async def _resolve_with_llm(
             validation_errors = [f'{type(error).__name__}: {error}']
         # an unresolved duplicate reference cannot delete its source or authorise merging it into another node
         validated[relative_id] = NodeDuplicate(id = relative_id, name = node.name, duplicate_candidate_id = -1)
+        source_retained_without_validation = True
         logger.warning(
             f'[RESOLVE_WITH_LLM] Filtered invalid duplicate decision for node {node.uuid}; '
             f'source node retained as new; validation_errors={validation_errors}',
@@ -737,6 +756,11 @@ async def _resolve_with_llm(
                 'validation_errors': validation_errors, 'action': 'retained_source_without_merge',
             }}, # extra
         ) # logger.warning
+
+    if checkpoint is not None and not source_retained_without_validation and len(validated) == len(llm_extracted_nodes):
+        await checkpoint(llm_client, identity, {
+            'entity_resolutions': [decision.model_dump(mode='json') for decision in validated.values()],
+        })
 
     node_resolutions: list[NodeDuplicate] = list(validated.values())
 
@@ -1403,6 +1427,20 @@ async def _process_summary_flight(
     validation_errors = []
     reduce_work = False
 
+    checkpoint = getattr(type(llm_client), 'checkpoint_graph_response', None)
+    identity = None
+    if checkpoint is not None:
+        identity = {'version': 1, 'prompt': prompt_name, 'group': group_id,
+                    'messages': [message.model_dump(mode='json') for message in prompt],
+                    'entities': [node.uuid for node in nodes], 'schema': SummarizedEntities.model_json_schema()}
+        saved = await checkpoint(llm_client, identity)
+        if saved is not None:
+            validated, errors = _validate_summary_response(saved, nodes)
+            if not errors and len(validated) == len(nodes):
+                for entity_id, node in nodes_by_entity_id.items():
+                    node.summary = truncate_at_sentence(validated[entity_id].summary, MAX_SUMMARY_CHARS)
+                return
+
     try:
         llm_response = await llm_client.generate_response(
             prompt, response_model = SummarizedEntities, model_size = ModelSize.small,
@@ -1485,6 +1523,10 @@ async def _process_summary_flight(
     unresolved = [node for entity_id, node in nodes_by_entity_id.items()
                   if entity_id not in summaries_by_entity_id]
     if not unresolved:
+        if checkpoint is not None:
+            await checkpoint(llm_client, identity, {
+                'summaries': [summary.model_dump(mode='json') for summary in summaries_by_entity_id.values()],
+            })
         return
     if len(nodes) == 1:
         raise LLMResponseError(

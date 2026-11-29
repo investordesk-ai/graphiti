@@ -1,21 +1,150 @@
 """Exercise real Neo4j reads/writes across independently sized Graphiti embedding generations."""
 
 import asyncio
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from graphiti_core.embedding_routing import current_graph_embedding_route, generation_embeddings
 from graphiti_core.errors import EmbeddingGenerationChangedError
+from graphiti_core.graphiti import AddEpisodeResults
+from graphiti_core.nodes import EpisodeType, EpisodicNode
 from graphiti_core.search import search_utils
 from graphiti_core.search.search_config import SearchConfig, NodeSearchConfig, NodeSearchMethod, NodeReranker
 from graphiti_core.search.search_config import EdgeSearchConfig, EdgeSearchMethod, EdgeReranker
 from graphiti_core.search.search_config import CommunitySearchConfig, CommunitySearchMethod, CommunityReranker
 from graphiti_core.search.search_filters import SearchFilters
-from test_neo4j_embedding_generation_int import scenario, rebuild
+from test_neo4j_embedding_generation_int import scenario, rebuild, snapshot
 from test_neo4j_ingest_recovery_int import sandbox_neo4j_driver
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+# compare exact source-backed fields and ranked retrieval against a fresh generation rebuilt end to end
+async def test_incremental_generation_matches_full_rebuild_fidelity(scenario):
+
+    async def embed(texts):
+        return [[1.0, 0.25, 0.5] if 'renewed' in text else [0.25, 1.0, 0.5] for text in texts]
+
+    scenario.target.create_batch.side_effect = embed
+    scenario.target.create = AsyncMock(return_value=[1.0, 0.25, 0.5])
+    await rebuild(scenario)
+    start = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    episode = EpisodicNode(name='Facility report', group_id=scenario.group, source=EpisodeType.text,
+                          source_description='Audited accounts, page 7', content='A renewed its facility with B.',
+                          valid_at=start, created_at=end)
+    edge = scenario.edge.model_copy(update={
+        'uuid': str(uuid4()), 'fact': episode.content, 'fact_embedding': [1.0, 0.0],
+        'valid_at': start, 'invalid_at': end, 'reference_time': start,
+        'episodes': [episode.uuid], 'attributes': {'source_page': 7, 'source_quote': episode.content},
+    }) # edge
+    prepared = AddEpisodeResults(episode=episode, nodes=[], edges=[edge], episodic_edges=[],
+                                 communities=[], community_edges=[])
+    original = scenario.identifier
+    async with scenario.graph.embedding_generation(original, 'a' * 64, 3, embedder=scenario.target,
+                                                    write=True, prepared_ingest=True) as selected:
+        await selected.commit_prepared_episode(prepared, saga='facility', previous_episode_uuid=None,
+                                               operation_key='operation', source_sha256='b' * 64)
+        assert await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group,
+                                                                    'operation', 'b' * 64)
+
+    canonical = await snapshot(scenario)
+    parent = next(row['properties'] for row in canonical[0] if row['properties'].get('uuid') == episode.uuid)
+    assert parent['content'] == episode.content
+    assert parent['source_description'] == 'Audited accounts, page 7'
+    fact = next(row['properties'] for row in canonical[1] if row['properties'].get('uuid') == edge.uuid)
+    assert fact['episodes'] == [episode.uuid]
+    assert fact['valid_at'].to_native() == start and fact['invalid_at'].to_native() == end
+    assert fact['source_page'] == 7 and fact['source_quote'] == episode.content
+
+    # the original generation and an independently rebuilt generation see the same canonical evidence
+    scenario.identifier = str(uuid4())
+    assert (await rebuild(scenario))['points'] == 5
+    assert await snapshot(scenario) == canonical
+    config = SearchConfig(
+        reranker_min_score=-1,
+        edge_config=EdgeSearchConfig(search_methods=[EdgeSearchMethod.cosine_similarity], reranker=EdgeReranker.mmr),
+    ) # config
+    compared = []
+    for generation in (original, scenario.identifier):
+        async with scenario.graph.embedding_generation(generation, 'a' * 64, 3, embedder=scenario.target) as graph:
+            vectors = await generation_embeddings(scenario.driver, 'edge', [edge.uuid, scenario.edge.uuid])
+            result = await graph.search_('renewed facility', config, group_ids=[scenario.group])
+            compared.append((vectors, [fact.uuid for fact in result.edges], result.edge_reranker_scores))
+    assert compared[0] == compared[1]
+    assert set(compared[0][1]) == {edge.uuid, scenario.edge.uuid}
+
+# the durable receipt distinguishes the canonical commit from its selected generation's vector completion
+async def test_prepared_generation_reconciles_only_affected_sources_and_replays(scenario, monkeypatch):
+
+    await rebuild(scenario)
+    reference_time = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    episode = EpisodicNode(name='Updated source', group_id=scenario.group, source=EpisodeType.text,
+                          source_description='Fixture report', content='A owns a further share of B',
+                          valid_at=reference_time)
+    updated_edge = scenario.edge.model_copy(update={
+        'fact': episode.content, 'episodes': [episode.uuid], 'fact_embedding': [1.0, 0.0],
+    }) # updated_edge
+    updated_node = scenario.nodes[0].model_copy(update={'summary': 'Changed prose', 'name_embedding': [1.0, 0.0]})
+    prepared = AddEpisodeResults(episode=episode, nodes=[updated_node], edges=[updated_edge],
+                                 episodic_edges=[], communities=[], community_edges=[])
+    operation, source = 'operation', 'b' * 64
+    context_options = {'embedder': scenario.target, 'group_ids': [scenario.group],
+                       'write': True, 'prepared_ingest': True}
+    original_rebuild = scenario.graph.rebuild_embedding_generation
+    full = AsyncMock(side_effect=AssertionError('Ingest must not scan the generation'))
+    monkeypatch.setattr(scenario.graph, 'rebuild_embedding_generation', full)
+    scenario.target.create_batch.reset_mock()
+
+    with pytest.raises(RuntimeError, match='Provider interrupted'):
+        async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **context_options) as selected:
+            await selected.commit_prepared_episode(prepared, saga='report', previous_episode_uuid=None,
+                                                   operation_key=operation, source_sha256=source)
+            scenario.target.create_batch.side_effect = RuntimeError('Provider interrupted')
+            await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+
+    assert await scenario.graph.prepared_episode_state(
+        episode.uuid, scenario.group, 'report', None, operation, source,
+    ) == 'committed'
+    scenario.target.create_batch.side_effect = lambda texts: [[0.1, 0.2, 0.3] for text in texts]
+    transaction = scenario.driver.transaction
+
+    # a disconnect after the vector writes but before marking the receipt rolls back the whole vector update
+    @asynccontextmanager
+    async def interrupt_completion():
+        async with transaction() as tx:
+            async def run(query, **parameters):
+                if 'SET e.ingest_vectors_complete = true' in query:
+                    raise RuntimeError('Vector transaction interrupted')
+                return await tx.run(query, **parameters)
+            yield type('InterruptedTransaction', (), {'run': staticmethod(run)})()
+
+    with monkeypatch.context() as injected:
+        injected.setattr(scenario.driver, 'transaction', interrupt_completion)
+        with pytest.raises(RuntimeError, match='Vector transaction interrupted'):
+            async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **context_options) as selected:
+                await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, embedder=scenario.target):
+        with pytest.raises(EmbeddingGenerationChangedError):
+            await generation_embeddings(scenario.driver, 'edge', [updated_edge.uuid])
+
+    scenario.target.create_batch.reset_mock()
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **context_options) as selected:
+        assert await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+        assert list(await generation_embeddings(scenario.driver, 'edge', [updated_edge.uuid])) == [updated_edge.uuid]
+    scenario.target.create_batch.assert_awaited_once_with([updated_edge.fact])
+
+    scenario.target.create_batch.reset_mock()
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **context_options) as selected:
+        assert await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+    full.assert_not_awaited()
+    scenario.target.create_batch.assert_not_awaited()
+    monkeypatch.setattr(scenario.graph, 'rebuild_embedding_generation', original_rebuild)
+    verified = await rebuild(scenario, verify_only=True)
+    assert verified['counts'] == {'entity': 2, 'edge': 1, 'community': 1}
+    scenario.target.create_batch.assert_not_awaited()
 
 # the actual high-level search and both internal search paths must agree on selected source vectors
 @pytest.mark.parametrize('reranker', ['rrf', 'mmr'])

@@ -45,7 +45,8 @@ from graphiti_core.edges import (
 from graphiti_core.embedder import EmbedderClient, OpenAIEmbedder
 from graphiti_core.errors import EdgeNotFoundError, NodeNotFoundError, EmbeddingGenerationChangedError
 from graphiti_core.graphiti_types import GraphitiClients
-from graphiti_core.embedding_routing import GraphEmbeddingRoute, graph_embedding_route
+from graphiti_core.embedding_routing import GraphEmbeddingRoute, current_graph_embedding_route
+from graphiti_core.embedding_routing import generation_group_ids, generation_source_snapshot, graph_embedding_route
 from graphiti_core.embedding_routing import validate_generation_vector
 from contextlib import asynccontextmanager
 from copy import copy
@@ -624,12 +625,15 @@ class Graphiti:
     async def embedding_generation(
         self, generation_id: str, fingerprint: str, dimensions: int, *,
         embedder: EmbedderClient, group_ids: list[str] | None = None, write: bool = False,
+        prepared_ingest: bool = False,
     ): # embedding_generation
 
         if self.driver.provider != GraphProvider.NEO4J:
             raise NotImplementedError('Graph embedding generation routing requires Neo4j')
         if not isinstance(embedder, EmbedderClient) or type(write) is not bool:
             raise ValueError('A generation requires its explicit embedder and read/write mode')
+        if type(prepared_ingest) is not bool or (prepared_ingest and not write):
+            raise ValueError('Prepared ingestion requires a selected generation write')
         if group_ids is not None and (not isinstance(group_ids, list)
             or any(not isinstance(value, str) or not value for value in group_ids)): # if
             raise ValueError('Generation scope requires explicit graph namespace identities')
@@ -720,10 +724,12 @@ class Graphiti:
         view.clients = self.clients.model_copy(update = {'embedder': view.embedder})
         view.nodes = NodeNamespace(driver, view.embedder)
         view.edges = EdgeNamespace(driver, view.embedder)
+        view._prepared_generation_write = prepared_ingest
+        view._prepared_generation_complete = False
         with graph_embedding_route(driver, route):
             yield view
-            if write:
-                # acknowledge a successful episode operation only after its current source vectors are reconciled
+            if write and not view._prepared_generation_complete:
+                # general writes and legacy receipts use the compatibility reconciliation path
                 await view.rebuild_embedding_generation(generation_id, fingerprint, dimensions,
                     embedder = view.embedder, group_ids = groups)
 
@@ -776,18 +782,6 @@ class Graphiti:
             scaled = [value / scale for value in values]
             length = math.sqrt(sum(value * value for value in scaled))
             return [value / length for value in scaled]
-
-        # names and facts use the stored text consumed by bulk generation; communities retain their public projection
-        def source_snapshot(row, kind):
-            uuid, text, group = row['uuid'], row['text'], row['group_id']
-            if not isinstance(uuid, str) or not uuid or not isinstance(text, str) or not text.strip():
-                raise ValueError(f'Graph {kind} source {uuid!r} has no complete identity and embedding text')
-            if group is not None and not isinstance(group, str):
-                raise ValueError(f'Graph {kind} source {uuid!r} has an invalid group identity')
-            projected = text.replace('\n', ' ') if kind == 'community' else text
-            document = {'kind': kind, 'uuid': uuid, 'group_id': group, 'text': text, 'projected': projected}
-            encoded = json.dumps(document, sort_keys = True, ensure_ascii = False, allow_nan = False)
-            return projected, hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
         await check()
         if not verify_only:
@@ -860,7 +854,7 @@ class Graphiti:
                     existing = {row['uuid']: row for row in saved}
                     pending = []
                     for row in page:
-                        text, source_hash = source_snapshot(row, kind)
+                        text, source_hash = generation_source_snapshot(row, kind)
                         stored = existing.get(row['uuid'])
                         valid = (stored is not None and stored['source_sha256'] == source_hash
                                  and stored.get('source_text') == row['text'])
@@ -2277,6 +2271,127 @@ class Graphiti:
             raise ValueError('Existing Neo4j receipt belongs to a different write')
         return 'committed'
 
+    # finish the selected generation's exact pending work without re-running episode resolution
+    async def reconcile_prepared_episode_embeddings(
+        self, episode_uuid: str, group_id: str, operation_key: str, source_sha256: str,
+    ) -> bool:
+
+        if not getattr(self, '_prepared_generation_write', False):
+            return False
+        route = current_graph_embedding_route(self.driver)
+        generation_group_ids(self.driver, [group_id])
+        identity = {'generation': route.generation_id, 'fingerprint': route.fingerprint,
+                    'dimensions': route.dimensions, 'episode': episode_uuid, 'group': group_id,
+                    'operation': operation_key, 'source': source_sha256}
+        receipt_match = (
+            'MATCH (g:GraphEmbeddingGeneration {uuid: $generation, fingerprint: $fingerprint, '
+            'dimensions: $dimensions, projection_version: 2}) '
+            'MATCH (e:Episodic {uuid: $episode, group_id: $group, ingest_operation_key: $operation, '
+            'ingest_source_sha256: $source, ingest_vector_generation: $generation, '
+            'ingest_vector_fingerprint: $fingerprint}) '
+        ) # receipt_match
+        rows, _, _ = await self.driver.execute_query(
+            receipt_match + 'RETURN e.ingest_vectors_complete AS complete, '
+            'e.ingest_vector_nodes AS nodes, e.ingest_vector_edges AS edges', **identity,
+        ) # execute_query
+        if not rows:
+            # a receipt made before journalling, or in another generation, still uses full reconciliation
+            return False
+        if len(rows) != 1 or type(rows[0]['complete']) is not bool:
+            raise EmbeddingGenerationChangedError('The episode has an invalid generation receipt')
+        if rows[0]['complete']:
+            self._prepared_generation_complete = True
+            return True
+
+        by_kind = {}
+        for kind, field, match, source in (
+            ('entity', 'nodes', 'MATCH (s:Entity)', 's.name'),
+            ('edge', 'edges', 'MATCH (:Entity)-[s:RELATES_TO]->(:Entity)', 's.fact'),
+        ):
+            ids = rows[0][field]
+            if (not isinstance(ids, list) or any(not isinstance(uuid, str) or not uuid for uuid in ids)
+                or ids != sorted(set(ids))): # if
+                raise EmbeddingGenerationChangedError('The episode has an invalid generation work list')
+            keys = [{'uuid': uuid, 'key': f'{route.generation_id}:{kind}:{uuid}'} for uuid in ids]
+            if not keys:
+                by_kind[kind] = (match, source, ids, [])
+                continue
+            sources, _, _ = await self.driver.execute_query(
+                'UNWIND $keys AS item ' + match + ' WHERE s.uuid = item.uuid AND s.group_id = $group '
+                'OPTIONAL MATCH (v:GraphEmbedding {uuid: item.key}) USING INDEX v:GraphEmbedding(uuid) '
+                'WHERE v.generation = $generation AND v.kind = $kind AND v.source_uuid = item.uuid '
+                'AND v.group_id = $group '
+                f'RETURN s.uuid AS uuid, s.group_id AS group_id, {source} AS text, item.key AS key, '
+                'v.source_sha256 AS saved_digest, v.source_text AS saved_text, v.embedding AS embedding',
+                keys=keys, group=group_id, generation=route.generation_id, kind=kind,
+            ) # execute_query
+            if sorted(row['uuid'] for row in sources) != ids:
+                # prepared episode writes update or add sources. Other paths own deletion and its reconciliation
+                raise EmbeddingGenerationChangedError('An affected canonical graph source vanished or changed scope')
+            values, required = [], []
+            for row in sources:
+                text, digest = generation_source_snapshot(row, kind)
+                value = {'uuid': row['uuid'], 'text': row['text'], 'key': row['key'], 'digest': digest}
+                if row['saved_digest'] == digest and row['saved_text'] == row['text']:
+                    try:
+                        validate_generation_vector(self.driver, row['embedding'])
+                    except ValueError:
+                        pass
+                    else:
+                        value['embedding'] = row['embedding']
+                if 'embedding' not in value:
+                    required.append((value, text))
+                values.append(value)
+            for start in range(0, len(required), 64):
+                batch = required[start:start + 64]
+                embeddings = await self.embedder.create_batch([text for value, text in batch])
+                if not isinstance(embeddings, list) or len(embeddings) != len(batch):
+                    raise ValueError('The generation embedder omitted one or more affected sources')
+                for (value, text), vector in zip(batch, embeddings, strict=True):
+                    value['embedding'] = validate_generation_vector(self.driver, vector)
+            by_kind[kind] = (match, source, ids, values)
+
+        # source text and ownership are checked again in the same transaction as vector completion
+        async with self.driver.transaction() as tx:
+            locked = await tx.run(
+                'MERGE (f:GraphIngestFence {scope: $scope}) SET f.lock_token = $token REMOVE f.lock_token',
+                scope=group_id, token=str(uuid4()),
+            ) # locked
+            await locked.consume()
+            receipt = await tx.run(
+                receipt_match + 'WHERE e.ingest_vector_nodes = $nodes AND e.ingest_vector_edges = $edges '
+                'RETURN e.ingest_vectors_complete AS complete',
+                **identity, nodes=by_kind['entity'][2], edges=by_kind['edge'][2],
+            ) # receipt
+            saved = await receipt.single()
+            if saved is None:
+                raise EmbeddingGenerationChangedError('The generation receipt changed before completion')
+            if not saved['complete']:
+                for kind, (match, source, ids, values) in by_kind.items():
+                    if not values:
+                        continue
+                    result = await tx.run(
+                        receipt_match + 'UNWIND $values AS value ' + match + ' WHERE s.uuid = value.uuid '
+                        f'AND s.group_id = $group AND {source} = value.text '
+                        'MERGE (v:GraphEmbedding {uuid: value.key}) '
+                        'ON CREATE SET v.generation = $generation, v.kind = $kind, v.source_uuid = value.uuid, '
+                        'v.group_id = $group '
+                        'WITH g, v, value WHERE v.generation = $generation AND v.kind = $kind '
+                        'AND v.source_uuid = value.uuid AND v.group_id = $group '
+                        'SET v.source_sha256 = value.digest, v.source_text = value.text, v.embedding = value.embedding '
+                        'MERGE (g)-[:HAS_EMBEDDING]->(v) RETURN count(v) AS written',
+                        **identity, values=values, kind=kind,
+                    ) # result
+                    if (await result.single(strict=True))['written'] != len(values):
+                        raise EmbeddingGenerationChangedError('An affected source changed during vector reconciliation')
+                marked = await tx.run(
+                    receipt_match + 'SET e.ingest_vectors_complete = true RETURN e.uuid AS uuid', **identity,
+                ) # marked
+                if (await marked.single(strict=True))['uuid'] != episode_uuid:
+                    raise EmbeddingGenerationChangedError('The episode did not acknowledge generation completion')
+        self._prepared_generation_complete = True
+        return True
+
     # persist a prepared Neo4j episode as one unit while the caller owns the company and execution guards
     async def commit_prepared_episode(
         self,
@@ -2370,6 +2485,24 @@ class Graphiti:
             ) # tx.run
             if (await receipt.single(strict=True))['uuid'] != episode.uuid:
                 raise RuntimeError('Neo4j failed to verify the episode receipt before commit')
+
+            if getattr(self, '_prepared_generation_write', False):
+                route = current_graph_embedding_route(self.driver)
+                generation_group_ids(self.driver, [episode.group_id])
+                journal = await tx.run(
+                    'MATCH (g:GraphEmbeddingGeneration {uuid: $generation, fingerprint: $fingerprint, '
+                    'dimensions: $dimensions, projection_version: 2}) '
+                    'MATCH (e:Episodic {uuid: $episode, ingest_operation_key: $operation}) '
+                    'SET e.ingest_vector_generation = g.uuid, e.ingest_vector_fingerprint = g.fingerprint, '
+                    'e.ingest_vector_nodes = $nodes, e.ingest_vector_edges = $edges, e.ingest_vectors_complete = false '
+                    'RETURN e.uuid AS uuid',
+                    generation=route.generation_id, fingerprint=route.fingerprint, dimensions=route.dimensions,
+                    episode=episode.uuid, operation=operation_key,
+                    nodes=sorted({node.uuid for node in prepared.nodes}),
+                    edges=sorted({edge.uuid for edge in prepared.edges}),
+                ) # journal
+                if (await journal.single(strict=True))['uuid'] != episode.uuid:
+                    raise EmbeddingGenerationChangedError('Generation ownership changed before graph commit')
 
         return episode.uuid
 
