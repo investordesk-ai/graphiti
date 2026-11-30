@@ -237,7 +237,9 @@ async def test_private_later_closure_cannot_change_public_history(sandbox_neo4j_
     try:
         await driver.execute_query(
             """CREATE (p:Episodic {uuid:$public_id, group_id:$group, created_at:$first})
-            CREATE (x:Episodic {uuid:$private_id, group_id:$group, created_at:$entered})
+            CREATE (x:Episodic {uuid:$private_id, group_id:$group, created_at:$entered,
+              valid_at:$entered, content:'A withdrew', source:'text', source_description:'PDF',
+              name:'Withdrawal', entity_edges:[]})
             CREATE (f:Episodic {uuid:$foreign_id, group_id:$group + '_foreign', created_at:$first})
             CREATE (n:Entity {group_id:$group})-[e:RELATES_TO {group_id:$group, uuid:$edge_id,
               episodes:[$public_id], valid_at:$first, evidence_temporal_version:1,
@@ -264,6 +266,15 @@ async def test_private_later_closure_cannot_change_public_history(sandbox_neo4j_
                 edge_id=public_edge.uuid, **params,
             ) # execute_query
             assert bool(rows) is visible, (allowed, world_time, knowledge_time)
+        graph = Graphiti(graph_driver=driver, llm_client=Mock(spec=LLMClient), embedder=Mock(spec=EmbedderClient),
+                         cross_encoder=Mock(spec=CrossEncoderClient))
+        await graph.remove_episode(private_id)
+        rows, _, _ = await driver.execute_query(
+            "MATCH ()-[e:RELATES_TO {uuid:$edge_id}]->() RETURN e.episodes AS support, "
+            "e.evidence_closure_episode_uuids AS closure, e.valid_at AS valid_at", edge_id=public_edge.uuid)
+        assert rows[0]['support'] == [public_id]
+        assert rows[0]['closure'] == [foreign_id]
+        assert rows[0]['valid_at'].to_native() == first
     finally:
         await driver.execute_query("MATCH (n) WHERE n.group_id IN [$group, $group + '_foreign'] DETACH DELETE n",
                                    group=group)

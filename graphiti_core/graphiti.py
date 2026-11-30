@@ -1881,7 +1881,7 @@ class Graphiti:
         pre_extracted_nodes: list[EntityNode] | None = None,
         pre_extracted_edges: list[EntityEdge] | None = None,
         timestamps_prepared: bool = False,
-        *, prepare_only: bool = False,
+        *, prepare_only: bool = False, replace_existing: bool = False,
     ) -> AddEpisodeResults:
         """
         Process an episode and update the graph.
@@ -1971,6 +1971,8 @@ class Graphiti:
                 'pre_extracted_nodes and pre_extracted_edges must be supplied together'
             )
 
+        if replace_existing and not prepare_only:
+            raise ValueError('An episode replacement must be prepared without making store changes')
         if prepare_only and (self.driver.provider != GraphProvider.NEO4J or not using_pre_extracted
                              or uuid is None or not group_id or update_communities):
             raise ValueError('Read-only episode preparation requires a scoped pre-extracted Neo4j episode')
@@ -1999,11 +2001,14 @@ class Graphiti:
                 # updated by dxb-software on 2026-08-28 to manually incorporate the fix from PR #1648
                 episode = None
 
-                if uuid is not None:
+                if uuid is not None and not replace_existing:
 
                     try:
 
                         episode = await EpisodicNode.get_by_uuid(self.driver, uuid)
+                        if using_pre_extracted and (episode.content != episode_body or episode.group_id != group_id
+                                                   or episode.valid_at != reference_time or episode.source != source):
+                            raise ValueError('Existing episode UUID identifies a different saved source')
 
                     except NodeNotFoundError:
 
@@ -2258,7 +2263,7 @@ class Graphiti:
     # tell the ingestion adapter whether it must resolve, resume a legacy episode or acknowledge a receipt
     async def prepared_episode_state(
         self, episode_uuid: str, group_id: str, saga: str, previous_episode_uuid: str | None,
-        operation_key: str, source_sha256: str,
+        operation_key: str, source_sha256: str, *, replace_existing: bool = False,
     ) -> str:
 
         if self.driver.provider != GraphProvider.NEO4J:
@@ -2272,9 +2277,13 @@ class Graphiti:
         ) # execute_query
         if not rows:
             return 'absent'
-        if len(rows) != 1 or rows[0]['group_id'] != group_id:
+        if len(rows) != 1:
             raise ValueError('Existing episode has no unique matching graph group')
         saved = rows[0]
+        if saved['group_id'] != group_id:
+            if replace_existing:
+                return 'absent'
+            raise ValueError('Existing episode has no unique matching graph group')
         if saved['operation'] is None:
             return 'legacy'
         if (saved['operation'], saved['source_sha256'], saved['saga'], saved['previous']) != (
@@ -2447,6 +2456,7 @@ class Graphiti:
         previous_episode_uuid: str | None,
         operation_key: str,
         source_sha256: str,
+        replace_existing: bool = False,
     ) -> str:
 
         episode = prepared.episode
@@ -2464,10 +2474,16 @@ class Graphiti:
             raise ValueError('An episode cannot precede itself')
 
         async with self.driver.transaction() as tx:
-            # a dropped PostgreSQL session cannot let two receipts race at the Neo4j commit boundary
+            # lock both scopes in a stable order before an atomic move can remove its old evidence
+            groups = {episode.group_id}
+            if replace_existing:
+                old = await tx.run('MATCH (e:Episodic {uuid:$episode}) RETURN e.group_id AS group_id',
+                                   episode=episode.uuid)
+                groups.update(row[0] for row in await old.values('group_id') if row[0])
             locked = await tx.run(
-                'MERGE (f:GraphIngestFence {scope: $scope}) SET f.lock_token = $token REMOVE f.lock_token',
-                scope=episode.group_id, token=str(uuid4()),
+                'UNWIND $groups AS scope WITH scope ORDER BY scope '
+                'MERGE (f:GraphIngestFence {scope: scope}) SET f.lock_token = $token REMOVE f.lock_token',
+                groups=sorted(groups), token=str(uuid4()),
             ) # locked
             await locked.consume()
             cancelled = await tx.run(
@@ -2488,9 +2504,21 @@ class Graphiti:
                 raise ValueError('Existing episode does not have a unique receipt')
             previous = dict(zip(('group_id', 'operation', 'source_sha256', 'saga', 'previous'),
                                 records[0], strict=True)) if records else None
-            if previous is not None:
-                if previous['group_id'] != episode.group_id:
+            if previous is not None and previous['group_id'] != episode.group_id:
+                old_group = previous['group_id']
+                if not replace_existing or old_group not in groups:
                     raise ValueError('Existing episode belongs to a different graph group')
+                proof = await tx.run(
+                    'MATCH (s:Saga {name:$saga,group_id:$scope})-[:HAS_EPISODE]->'
+                    '(e:Episodic {uuid:$episode,group_id:$scope}) '
+                    'WHERE e.content=$body RETURN count(e) AS matches',
+                    saga=saga, scope=old_group, episode=episode.uuid, body=episode.content,
+                ) # proof
+                if (await proof.single(strict=True))['matches'] != 1:
+                    raise ValueError('Promotion requires the exact previous episode body and owning saga')
+                await self._withdraw_neo4j_episode(tx, episode.uuid, old_group)
+                previous = None
+            if previous is not None:
                 if previous['operation'] is not None:
                     if (previous['operation'], previous['source_sha256'], previous['saga'], previous['previous']) != (
                         operation_key, source_sha256, saga, previous_episode_uuid,
@@ -3145,9 +3173,106 @@ class Graphiti:
         await add_nodes_and_edges_bulk(self.driver, [], [], nodes, edges, self.embedder)
         return AddTripletResults(edges=edges, nodes=nodes)
 
+    # remove one source and its temporal effects while the caller owns the Neo4j scope fence
+    async def _withdraw_neo4j_episode(self, tx, episode_uuid, group_id):
+
+        source = await tx.run("""
+            MATCH (p:Episodic {uuid:$episode, group_id:$scope})
+            OPTIONAL MATCH (p)-[:MENTIONS]->(n:Entity {group_id:$scope})
+            RETURN collect(DISTINCT n.uuid) AS nodes
+            """, episode=episode_uuid, scope=group_id)
+        nodes = (await source.single(strict=True))['nodes']
+
+        edges = await tx.run("""
+            MATCH (n:Entity)-[e:RELATES_TO {group_id:$scope}]->(m:Entity)
+            WHERE $episode IN coalesce(e.episodes, [])
+               OR $episode IN coalesce(e.evidence_closure_episode_uuids, [])
+               OR $episode IN coalesce(e.evidence_conflict_episode_uuids, [])
+            RETURN e.uuid AS uuid, coalesce(e.episodes, []) AS support,
+                   coalesce(e.evidence_closure_episode_uuids, []) AS closure,
+                   coalesce(e.evidence_closure_effective_millis, []) AS effective,
+                   coalesce(e.evidence_conflict_episode_uuids, []) AS conflicts
+            """, episode=episode_uuid, scope=group_id)
+        for row in await edges.data():
+            if len(row['closure']) != len(row['effective']):
+                raise ValueError('The withdrawn episode has incomplete temporal evidence')
+            support = [item for item in row['support'] if item != episode_uuid]
+            if row['support'] and not support:
+                removed = await tx.run("""
+                    MATCH ()-[r:RELATES_TO {uuid:$uuid,group_id:$scope}]->()
+                    DELETE r
+                    WITH count(*) AS ignored
+                    MATCH (v:GraphEmbedding {source_uuid:$uuid,kind:'edge',group_id:$scope}) DELETE v
+                    """, uuid=row['uuid'], scope=group_id)
+                await removed.consume()
+                continue
+            closures = [(item, moment) for item, moment in zip(row['closure'], row['effective'], strict=True)
+                        if item != episode_uuid]
+            replaced_primary = bool(row['support']) and row['support'][0] == episode_uuid
+            updated = await tx.run("""
+                MATCH ()-[r:RELATES_TO {uuid:$uuid,group_id:$scope}]->()
+                OPTIONAL MATCH (replacement:Episodic {uuid:$primary,group_id:$scope})
+                WITH r,replacement WHERE NOT $replace_primary OR replacement IS NOT NULL
+                SET r.episodes=$support, r.evidence_closure_episode_uuids=$closure,
+                    r.evidence_closure_effective_millis=$effective, r.evidence_conflict_episode_uuids=$conflicts,
+                    r.created_at=CASE WHEN $replace_primary THEN replacement.created_at ELSE r.created_at END,
+                    r.reference_time=CASE WHEN $replace_primary THEN replacement.valid_at ELSE r.reference_time END
+                RETURN count(r) AS updated
+                """, uuid=row['uuid'], scope=group_id, primary=support[0] if support else None,
+                replace_primary=replaced_primary, support=support, closure=[item for item,_ in closures],
+                effective=[moment for _,moment in closures],
+                conflicts=[item for item in row['conflicts'] if item != episode_uuid])
+            if (await updated.single(strict=True))['updated'] != 1:
+                raise ValueError('The source withdrawal could not verify its remaining relationship evidence')
+
+        timeline = await tx.run("""
+            MATCH (p:Episodic {uuid:$episode,group_id:$scope})
+            OPTIONAL MATCH (s:Saga {group_id:$scope})-[:HAS_EPISODE]->(p)
+            OPTIONAL MATCH (before:Episodic {group_id:$scope})-[:NEXT_EPISODE]->(p)
+            OPTIONAL MATCH (p)-[:NEXT_EPISODE]->(after:Episodic {group_id:$scope})
+            RETURN s.uuid AS saga, before.uuid AS before, after.uuid AS after
+            """, episode=episode_uuid, scope=group_id)
+        previous = await timeline.single(strict=True)
+        if previous['saga'] is not None:
+            amended = await tx.run("""
+                MATCH (s:Saga {uuid:$saga,group_id:$scope})
+                SET s.first_episode_uuid=CASE WHEN s.first_episode_uuid=$episode THEN $after ELSE s.first_episode_uuid END,
+                    s.last_episode_uuid=CASE WHEN s.last_episode_uuid=$episode THEN $before ELSE s.last_episode_uuid END,
+                    s.summary='', s.last_summarized_at=null, s.last_summarized_episode_valid_at=null
+                """, saga=previous['saga'], scope=group_id, episode=episode_uuid,
+                before=previous['before'], after=previous['after'])
+            await amended.consume()
+        deleted = await tx.run('MATCH (p:Episodic {uuid:$episode,group_id:$scope}) DETACH DELETE p',
+                               episode=episode_uuid, scope=group_id)
+        await deleted.consume()
+        if previous['before'] and previous['after']:
+            await self.driver.next_episode_edge_ops.save(self.driver, NextEpisodeEdge(
+                source_node_uuid=previous['before'], target_node_uuid=previous['after'],
+                group_id=group_id, created_at=utc_now(),
+            ), tx=tx)
+        unused = await tx.run("""
+            UNWIND $nodes AS id MATCH (n:Entity {uuid:id,group_id:$scope})
+            WHERE NOT EXISTS { MATCH (:Episodic)-[:MENTIONS]->(n) }
+              AND NOT EXISTS { MATCH (n)-[:RELATES_TO]-() }
+            OPTIONAL MATCH (v:GraphEmbedding {source_uuid:id,kind:'entity',group_id:$scope})
+            WITH n, collect(v) AS vectors
+            FOREACH (v IN vectors | DELETE v)
+            DETACH DELETE n
+            """, nodes=nodes, scope=group_id)
+        await unused.consume()
+
     async def remove_episode(self, episode_uuid: str):
         # Find the episode to be deleted
         episode = await EpisodicNode.get_by_uuid(self.driver, episode_uuid)
+        if self.driver.provider == GraphProvider.NEO4J:
+            async with self.driver.transaction() as tx:
+                locked = await tx.run(
+                    'MERGE (f:GraphIngestFence {scope:$scope}) SET f.lock_token=$token REMOVE f.lock_token',
+                    scope=episode.group_id, token=str(uuid4()),
+                ) # locked
+                await locked.consume()
+                await self._withdraw_neo4j_episode(tx, episode_uuid, episode.group_id)
+            return
 
         # Find edges mentioned by the episode
         edges = await EntityEdge.get_by_uuids(self.driver, episode.entity_edges)

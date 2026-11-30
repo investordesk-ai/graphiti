@@ -130,7 +130,18 @@ async def semaphore_gather(
         async with semaphore:
             return await coroutine
 
-    return await asyncio.gather(*(_wrap_coroutine(coroutine) for coroutine in coroutines))
+    tasks = [asyncio.create_task(_wrap_coroutine(coroutine)) for coroutine in coroutines]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        # stop sibling calls before their caller changes the graph scope or retries the operation
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        # a cancelled task may never have acquired the semaphore or started its input coroutine
+        for coroutine in coroutines:
+            coroutine.close()
+        raise
 
 
 def validate_group_id(group_id: str | None) -> bool:
