@@ -12,6 +12,7 @@ from pathlib import Path
 NEO4J_IMAGE = 'neo4j@sha256:362542416de6c09a971484d1893878016cc3b5cdec166e54b1c824a220ecd6b9'
 UNIT_TESTS = [
     'tests/test_ingest_recovery_counts.py',
+    'tests/utils/search/test_edge_bfs_query_shape.py',
     'tests/test_embedding_generation.py', 'tests/test_embedding_routing.py', 'tests/test_embedding_group_inventory.py',
     'tests/driver/test_neo4j_mention_replay.py', 'tests/driver/test_neo4j_episode_ops.py',
     'tests/utils/maintenance/test_bulk_utils.py', 'tests/llm_client/test_response_recovery.py',
@@ -24,7 +25,8 @@ UNIT_TESTS = [
 ] # UNIT_TESTS
 INTEGRATION_TESTS = ['tests/test_neo4j_ingest_recovery_int.py', 'tests/test_neo4j_episode_replay_int.py',
                      'tests/test_neo4j_embedding_generation_int.py', 'tests/test_neo4j_generation_routing_int.py',
-                     'tests/test_neo4j_atomic_promotion_int.py']
+                     'tests/test_neo4j_atomic_promotion_int.py',
+                     'tests/test_neo4j_ordered_frontier_int.py']
 
 # retain command output and propagate failures instead of allowing a partial green CI result
 def command(arguments, *, log = None, timeout = 120):

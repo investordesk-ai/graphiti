@@ -1,22 +1,4 @@
-"""Query-shape regression tests for edge_bfs_search (no live database).
-
-Completes #1500 on the generic path in ``graphiti_core/search/search_utils.py``,
-which is what executes today for FalkorDB and Neo4j (``driver.search_interface``
-is never assigned, so the driver-level operations modules patched by #1500 are
-not reached at runtime).
-
-The BFS query must consume the relationships already produced by
-``UNWIND relationships(path)`` directly (``startNode``/``endNode``) instead of
-re-matching every hit by uuid against the whole graph
-(``MATCH (n:Entity)-[e:RELATES_TO {uuid: rel.uuid}]-(m:Entity)``), which caused
-an O(matches x graph) scan per row. Because the BFS path traverses
-``RELATES_TO|MENTIONS``, the explicit ``type(e) = 'RELATES_TO'`` guard must be
-kept: the old re-MATCH filtered MENTIONS edges out implicitly.
-
-Mirrors the RecordingExecutor approach of tests/test_falkordb_search_ops.py
-(#1500): a recording driver captures the emitted Cypher, so no database
-connection is required.
-"""
+"""Query-shape regression tests for bounded edge search."""
 
 from typing import Any
 
@@ -58,7 +40,7 @@ class RecordingNeptuneDriver(RecordingDriver):
 
 
 @pytest.mark.asyncio
-async def test_edge_bfs_search_consumes_path_relationships_directly():
+async def test_neo4j_edge_bfs_search_deduplicates_each_frontier():
     driver = RecordingDriver()
 
     await edge_bfs_search(
@@ -69,12 +51,11 @@ async def test_edge_bfs_search_consumes_path_relationships_directly():
         group_ids=['group-a'],
     )
 
-    assert 'WITH rel AS e, startNode(rel) AS n, endNode(rel) AS m' in driver.cypher_query
-    # The path traverses RELATES_TO|MENTIONS; the old re-MATCH filtered MENTIONS
-    # implicitly, so the rewrite must keep an explicit type guard.
-    assert "WHERE type(e) = 'RELATES_TO'" in driver.cypher_query
-    # The expensive per-row re-MATCH must be gone.
-    assert 'uuid: rel.uuid' not in driver.cypher_query
+    assert 'MATCH (n)-[e:RELATES_TO]->(m:Entity)' in driver.cypher_query
+    assert 'collect(DISTINCT next) AS next_frontier' in driver.cypher_query
+    assert 'WHERE NOT next IN visited' in driver.cypher_query
+    assert 'ORDER BY e.uuid ASC LIMIT $limit' in driver.cypher_query
+    assert 'relationships(path)' not in driver.cypher_query
     # Downstream filters still see the relationship. The return helper derives
     # direction from it so undirected matching cannot swap edge endpoints.
     assert 'e.group_id IN $group_ids' in driver.cypher_query
