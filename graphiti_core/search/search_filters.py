@@ -157,6 +157,8 @@ def edge_search_filter_query_constructor(
                 'WHERE episode.uuid IN coalesce(e.episodes, []) '
                 'AND episode.group_id = e.group_id AND episode.uuid IN $episode_uuids '
                 'AND episode.created_at <= $episode_created_at_lte '
+                'AND (NOT coalesce(e.vault_financial_publication, false) '
+                'OR e.created_at <= $episode_created_at_lte) '
                 '}'
             )
             filter_params['episode_created_at_lte'] = filters.episode_created_at_lte

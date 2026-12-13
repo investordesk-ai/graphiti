@@ -26,7 +26,7 @@ UNIT_TESTS = [
 INTEGRATION_TESTS = ['tests/test_neo4j_ingest_recovery_int.py', 'tests/test_neo4j_episode_replay_int.py',
                      'tests/test_neo4j_embedding_generation_int.py', 'tests/test_neo4j_generation_routing_int.py',
                      'tests/test_neo4j_atomic_promotion_int.py',
-                     'tests/test_neo4j_ordered_frontier_int.py']
+                     'tests/test_neo4j_ordered_frontier_int.py', 'tests/test_neo4j_financial_publication_int.py']
 
 # retain command output and propagate failures instead of allowing a partial green CI result
 def command(arguments, *, log = None, timeout = 120):

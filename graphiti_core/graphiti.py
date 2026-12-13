@@ -49,6 +49,7 @@ from graphiti_core.graphiti_types import GraphitiClients
 from graphiti_core.embedding_routing import GraphEmbeddingRoute, current_graph_embedding_route
 from graphiti_core.embedding_routing import generation_group_ids, generation_source_snapshot, graph_embedding_route
 from graphiti_core.embedding_routing import validate_generation_vector
+from graphiti_core.financial_publication import commit_financial_publication, financial_publication_state
 from contextlib import asynccontextmanager
 from copy import copy
 from graphiti_core.helpers import (
@@ -2446,6 +2447,36 @@ class Graphiti:
                     raise EmbeddingGenerationChangedError('The episode did not acknowledge generation completion')
         self._prepared_generation_complete = True
         return True
+
+    # check late financial evidence independently of the original episode’s immutable receipt
+    async def financial_publication_state(
+        self, episode_uuid: str, group_id: str, *, saga: str, operation_key: str,
+        source_sha256: str, financial_sha256: str,
+    ) -> str:
+
+        state = await financial_publication_state(
+            self.driver, episode=episode_uuid, group=group_id, saga=saga,
+            operation=operation_key, source=source_sha256, financial_source=financial_sha256,
+        ) # financial_publication_state
+        if state == 'committed' and current_graph_embedding_route(self.driver) is not None:
+            self._prepared_generation_complete = True
+        return state
+
+    # add verified source-owned finance assertions under their own receipt
+    async def commit_financial_publication(
+        self, prepared: AddEpisodeResults, *, saga: str, operation_key: str,
+        source_sha256: str, financial_sha256: str, superseded: dict[str, tuple[int, ...]],
+        mutation_guard=nullcontext,
+    ) -> str:
+
+        written = await commit_financial_publication(
+            self.driver, self.embedder, prepared, saga=saga, operation=operation_key,
+            source=source_sha256, financial_source=financial_sha256, superseded=superseded,
+            mutation_guard=mutation_guard,
+        ) # commit_financial_publication
+        if current_graph_embedding_route(self.driver) is not None:
+            self._prepared_generation_complete = True
+        return written
 
     # persist a prepared Neo4j episode as one unit while the caller owns the company and execution guards
     async def commit_prepared_episode(
