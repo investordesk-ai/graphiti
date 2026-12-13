@@ -112,7 +112,47 @@ def test_node_budget_rejection_reduces_work(scenario):
     assert [len(batch) for batch in history] == [4, 1, 1, 1, 1]
     assert len(result[0]) == 4
 
-# a transport interruption retains validated node decisions for the owning service's checkpoint
+# two unusable model replies can retain an exact mention without linking it to an unverified entity
+@pytest.mark.parametrize('grounded', [True, False])
+def test_provider_output_rejection_preserves_only_grounded_mentions(scenario, grounded):
+
+    episode, incoming, candidates, model, clients = scenario
+    node = incoming[0]
+    start = episode.content.index(node.name) if grounded else -1
+    node.attributes.update(evidence_summary_version=1, evidence_mention_start=start,
+                           evidence_mention_end=start + len(node.name))
+    model.generate_response.side_effect = LLMResponseError('Provider returned unusable output',
+        recovery_action='review', diagnostics={'code': 'provider_output_rejected'})
+    if not grounded:
+        with pytest.raises(LLMResponseError, match='Node providers require recovery'):
+            asyncio.run(node_operations.resolve_extracted_nodes(clients, [node], episode))
+        return
+    nodes, mapping, duplicates = asyncio.run(node_operations.resolve_extracted_nodes(clients, [node], episode))
+    assert [item.uuid for item in nodes] == [node.uuid]
+    assert mapping[node.uuid] == node.uuid and not duplicates
+
+# preserve a validated fact without accepting model-directed merges or changes to an older edge
+@pytest.mark.parametrize('grounded', [True, False])
+def test_provider_output_rejection_preserves_only_grounded_facts(scenario, grounded):
+
+    episode, _, _, model, _ = scenario
+    quote = 'Facts A, B, C and D' if grounded else 'Not in the episode'
+    edge = EntityEdge(group_id='company', name='RELATION', source_node_uuid='a', target_node_uuid='b',
+        fact=quote, created_at=episode.valid_at, attributes={
+            'evidence_temporal_version': 1, 'evidence_relation_source_quote': quote,
+        }) # edge
+    previous = edge.model_copy(update={'uuid': 'canonical', 'fact': 'A different source'})
+    model.generate_response.side_effect = LLMResponseError('Provider returned unusable output',
+        recovery_action='review', diagnostics={'code': 'provider_output_rejected'})
+    if not grounded:
+        with pytest.raises(LLMResponseError, match='Edge providers require recovery'):
+            asyncio.run(edge_operations.resolve_extracted_edge(model, edge, [previous], [previous], episode,
+                                                                extract_timestamps=False))
+        return
+    selected, invalidated, _ = asyncio.run(edge_operations.resolve_extracted_edge(model, edge, [previous], [previous],
+                                                                                  episode, extract_timestamps=False))
+    assert selected.uuid == edge.uuid and selected.fact == quote
+    assert not invalidated and previous.invalid_at is None
 def test_node_correction_outage_preserves_valid_decisions(scenario):
 
     episode, incoming, candidates, model, clients = scenario

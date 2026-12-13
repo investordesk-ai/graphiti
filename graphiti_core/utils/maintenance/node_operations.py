@@ -740,7 +740,14 @@ async def _resolve_with_llm(
                 action = 'retry'
             elif isinstance(error, RefusalError):
                 action = 'review'
-            if action in ('retry', 'review'):
+            offset = node.attributes.get('evidence_mention_start')
+            end = node.attributes.get('evidence_mention_end')
+            grounded_recovery = (isinstance(error, LLMResponseError) and action == 'review'
+                                 and error.diagnostics.get('code') == 'provider_output_rejected'
+                                 and node.attributes.get('evidence_summary_version') == 1 and episode is not None
+                                 and type(offset) is int and type(end) is int and 0 <= offset < end <= len(episode.content)
+                                 and episode.content[offset:end].casefold() == node.name.casefold())
+            if action in ('retry', 'review') and not grounded_recovery:
                 raise LLMResponseError(
                     'Node providers require recovery', recovery_action = action,
                     diagnostics = {

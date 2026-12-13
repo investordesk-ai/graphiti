@@ -1841,7 +1841,13 @@ async def resolve_extracted_edge(
                 action = 'retry'
             elif isinstance(error, RefusalError):
                 action = 'review'
-            if action in ('retry', 'review'):
+            quote = extracted_edge.attributes.get('evidence_relation_source_quote')
+            grounded_recovery = (isinstance(error, LLMResponseError) and action == 'review'
+                                 and error.diagnostics.get('code') == 'provider_output_rejected'
+                                 and extracted_edge.attributes.get('evidence_temporal_version') == 1
+                                 and episode is not None and isinstance(quote, str) and bool(quote.strip())
+                                 and quote in episode.content)
+            if action in ('retry', 'review') and not grounded_recovery:
                 raise LLMResponseError(
                     'Edge providers require recovery', recovery_action = action,
                     diagnostics = {
@@ -1850,6 +1856,9 @@ async def resolve_extracted_edge(
                         'error_type': type(error).__name__, 'error': str(error),
                     },
                 ) from error # raise
+            if grounded_recovery:
+                # a rejected model output cannot authorise a merge or change the validity of another source
+                llm_response = None
             validation_errors = [f'{type(error).__name__}: {error}']
 
         if validation_errors:

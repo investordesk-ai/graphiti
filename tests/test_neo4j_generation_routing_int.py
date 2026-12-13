@@ -391,3 +391,63 @@ async def test_prepared_vector_inference_precedes_the_mutation_guard(scenario):
             episode.uuid, scenario.group, operation, source, mutation_guard=guard,
         ) # reconcile_prepared_episode_embeddings
     assert events == ['embedded', 'guard-acquired', 'guard-released']
+
+# an old canonical receipt reconciles only its sources without scanning the active generation
+@pytest.mark.parametrize('foreign_mention',[False,True])
+async def test_legacy_receipt_reconciles_once_and_keeps_canonical_source(scenario, monkeypatch, foreign_mention):
+
+    await rebuild(scenario)
+    reference = datetime(2026, 4, 1, tzinfo=timezone.utc)
+    episode = EpisodicNode(name='Legacy report', group_id=scenario.group, source=EpisodeType.text,
+                          source_description='Archived report, page 7', content='Original evidence.',
+                          valid_at=reference, created_at=reference)
+    prepared = AddEpisodeResults(episode=episode, nodes=[], edges=[], episodic_edges=[],
+                                 communities=[], community_edges=[])
+    operation, source = 'legacy-operation', 'e' * 64
+    options = {'embedder': scenario.target, 'group_ids': [scenario.group], 'write': True, 'prepared_ingest': True}
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **options) as selected:
+        await selected.commit_prepared_episode(prepared, saga='report', previous_episode_uuid=None,
+                                               operation_key=operation, source_sha256=source)
+        assert await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+
+    await scenario.driver.execute_query(
+        'MATCH (e:Episodic {uuid: $uuid}) REMOVE e.ingest_vector_generation, e.ingest_vector_fingerprint, '
+        'e.ingest_vector_nodes, e.ingest_vector_edges, e.ingest_vectors_complete', uuid=episode.uuid,
+    ) # execute_query
+    original = type(scenario.graph).rebuild_embedding_generation
+    scans = []
+
+    async def reconcile(self, identifier, *args, **kwargs):
+        scans.append(identifier)
+        return await original(self, identifier, *args, **kwargs)
+
+    monkeypatch.setattr(type(scenario.graph), 'rebuild_embedding_generation', reconcile)
+    if foreign_mention:
+        await scenario.driver.execute_query(
+            'MATCH (e:Episodic {uuid:$id}) CREATE (n:Entity {uuid:$node,group_id:$other}) '
+            'CREATE (e)-[:MENTIONS {group_id:$group}]->(n)',
+            id=episode.uuid,node=str(uuid4()),other='another-portfolio',group=scenario.group,
+        ) # execute_query
+        scenario.target.create_batch.reset_mock()
+        # an ingest rejection exits the selected generation before the caller handles its deferred work
+        with pytest.raises(EmbeddingGenerationChangedError, match='scoped vector work inventory'):
+            async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **options) as selected:
+                await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+        assert scans == []
+        scenario.target.create_batch.assert_not_called()
+        return
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **options) as selected:
+        assert await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+    assert scans == []
+
+    scenario.target.create_batch.reset_mock()
+    async with scenario.graph.embedding_generation(scenario.identifier, 'a' * 64, 3, **options) as selected:
+        assert await selected.reconcile_prepared_episode_embeddings(episode.uuid, scenario.group, operation, source)
+    assert scans == []
+    scenario.target.create_batch.assert_not_called()
+    rows, _, _ = await scenario.driver.execute_query(
+        'MATCH (e:Episodic {uuid: $uuid}) RETURN e.content AS content, '
+        'e.ingest_operation_key AS operation, e.ingest_source_sha256 AS source',
+        uuid=episode.uuid,
+    ) # execute_query
+    assert [dict(row) for row in rows] == [{'content': episode.content, 'operation': operation, 'source': source}]

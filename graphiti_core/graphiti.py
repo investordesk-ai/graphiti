@@ -737,7 +737,7 @@ class Graphiti:
         with graph_embedding_route(driver, route):
             yield view
             if write and not view._prepared_generation_complete:
-                # general writes and legacy receipts use the compatibility reconciliation path
+                # general non-receipt writes use the compatibility reconciliation path
                 async with mutation_guard():
                     await view.rebuild_embedding_generation(generation_id, fingerprint, dimensions,
                         embedder = view.embedder, group_ids = groups)
@@ -2345,8 +2345,39 @@ class Graphiti:
             'e.ingest_vector_nodes AS nodes, e.ingest_vector_edges AS edges', **identity,
         ) # execute_query
         if not rows:
-            # a receipt made before journalling, or in another generation, still uses full reconciliation
-            return False
+            # recover source identities from this immutable canonical receipt before using the existing work path
+            async with mutation_guard(), self.driver.transaction() as tx:
+                locked = await tx.run(
+                    'MERGE (f:GraphIngestFence {scope:$group}) SET f.lock_token=$token REMOVE f.lock_token',
+                    group=group_id, token=str(uuid4()),
+                ) # locked
+                await locked.consume()
+                recovered = await tx.run(
+                    '''MATCH (:GraphEmbeddingGeneration {uuid:$generation, fingerprint:$fingerprint,
+                              dimensions:$dimensions, projection_version:2})
+                       MATCH (e:Episodic {uuid:$episode,group_id:$group,ingest_operation_key:$operation,
+                                          ingest_source_sha256:$source})
+                       WHERE (e.ingest_vector_generation IS NULL OR e.ingest_vector_generation <> $generation)
+                         AND NOT EXISTS { MATCH (:GraphCancelledIngest {scope:$group,operation:$operation}) }
+                         AND NOT EXISTS {
+                             MATCH (e)-[mention:MENTIONS]->(node)
+                             WHERE mention.group_id IS NULL OR mention.group_id <> $group
+                                OR NOT node:Entity OR node.group_id IS NULL OR node.group_id <> $group
+                         }
+                       OPTIONAL MATCH (e)-[:MENTIONS {group_id:$group}]->(node:Entity {group_id:$group})
+                       WITH e, collect(DISTINCT node.uuid) AS nodes
+                       SET e.ingest_vector_generation=$generation, e.ingest_vector_fingerprint=$fingerprint,
+                           e.ingest_vector_nodes=nodes, e.ingest_vector_edges=coalesce(e.entity_edges, []),
+                           e.ingest_vectors_complete=false
+                       RETURN nodes, coalesce(e.entity_edges, []) AS edges''', **identity,
+                ) # recovered
+                work = await recovered.single()
+                if work is None:
+                    raise EmbeddingGenerationChangedError('The legacy episode has no exact scoped vector work inventory')
+                nodes, edges = sorted(set(work['nodes'])), sorted(set(work['edges']))
+                await (await tx.run(receipt_match + 'SET e.ingest_vector_nodes=$nodes,e.ingest_vector_edges=$edges',
+                                    **identity, nodes=nodes, edges=edges)).consume()
+            rows = [{'complete': False, 'nodes': nodes, 'edges': edges}]
         if len(rows) != 1 or type(rows[0]['complete']) is not bool:
             raise EmbeddingGenerationChangedError('The episode has an invalid generation receipt')
         if rows[0]['complete']:
