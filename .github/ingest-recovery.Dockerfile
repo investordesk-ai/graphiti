@@ -11,6 +11,6 @@ COPY graphiti_core /tmp/graphiti/graphiti_core/
 RUN python -m pip install --no-cache-dir \
     "/tmp/graphiti[tracing]" pytest==9.1.1 pytest-asyncio==1.3.0 \
     pydantic==2.14.2 neo4j==6.4.1 openai==3.41.0 tenacity==9.2.1 \
-    numpy==2.5.4 python-dotenv==1.2.4 posthog==7.81.0 httpx==0.28.1 \
+    numpy==2.5.4 python-dotenv==1.2.4 httpx==0.28.1 \
     opentelemetry-api==1.45.2 opentelemetry-sdk==1.45.2 \
     && rm -rf /tmp/graphiti

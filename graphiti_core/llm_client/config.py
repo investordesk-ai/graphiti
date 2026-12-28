@@ -60,7 +60,7 @@ class LLMConfig:
                                                                 Defaults to "gpt-5.5".
 
                 base_url (str, optional): The base URL of the LLM API service.
-                                                                        Defaults to "https://api.openai.com", which is OpenAI's standard API endpoint.
+                                                                        Required when constructing a client without an injected transport.
                                                                         This can be changed if using a different provider or a custom endpoint.
 
                 small_model (str, optional): The specific LLM model to use for generating responses of simpler prompts.

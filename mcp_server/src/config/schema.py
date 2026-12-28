@@ -88,59 +88,14 @@ class OpenAIProviderConfig(BaseModel):
     """OpenAI provider configuration."""
 
     api_key: str | None = None
-    api_url: str = 'https://api.openai.com/v1'
+    api_url: str = ''
     organization_id: str | None = None
-
-
-class AzureOpenAIProviderConfig(BaseModel):
-    """Azure OpenAI provider configuration."""
-
-    api_key: str | None = None
-    api_url: str | None = None
-    api_version: str = '2024-10-21'
-    deployment_name: str | None = None
-    use_azure_ad: bool = False
-
-
-class AnthropicProviderConfig(BaseModel):
-    """Anthropic provider configuration."""
-
-    api_key: str | None = None
-    api_url: str = 'https://api.anthropic.com'
-    max_retries: int = 3
-
-
-class GeminiProviderConfig(BaseModel):
-    """Gemini provider configuration."""
-
-    api_key: str | None = None
-    project_id: str | None = None
-    location: str = 'us-central1'
-
-
-class GroqProviderConfig(BaseModel):
-    """Groq provider configuration."""
-
-    api_key: str | None = None
-    api_url: str = 'https://api.groq.com/openai/v1'
-
-
-class VoyageProviderConfig(BaseModel):
-    """Voyage AI provider configuration."""
-
-    api_key: str | None = None
-    api_url: str = 'https://api.voyageai.com/v1'
-    model: str = 'voyage-3'
 
 
 class LLMProvidersConfig(BaseModel):
     """LLM providers configuration."""
 
     openai: OpenAIProviderConfig | None = None
-    azure_openai: AzureOpenAIProviderConfig | None = None
-    anthropic: AnthropicProviderConfig | None = None
-    gemini: GeminiProviderConfig | None = None
-    groq: GroqProviderConfig | None = None
 
 
 class LLMConfig(BaseModel):
@@ -167,9 +122,6 @@ class EmbedderProvidersConfig(BaseModel):
     """Embedder providers configuration."""
 
     openai: OpenAIProviderConfig | None = None
-    azure_openai: AzureOpenAIProviderConfig | None = None
-    gemini: GeminiProviderConfig | None = None
-    voyage: VoyageProviderConfig | None = None
 
 
 class EmbedderConfig(BaseModel):

@@ -16,62 +16,11 @@ try:
 except ImportError:
     HAS_FALKOR = False
 
-# Try to import additional providers if available
-try:
-    from graphiti_core.embedder.azure_openai import AzureOpenAIEmbedderClient
-
-    HAS_AZURE_EMBEDDER = True
-except ImportError:
-    HAS_AZURE_EMBEDDER = False
-
-try:
-    from graphiti_core.embedder.gemini import GeminiEmbedder
-
-    HAS_GEMINI_EMBEDDER = True
-except ImportError:
-    HAS_GEMINI_EMBEDDER = False
-
-try:
-    from graphiti_core.embedder.voyage import VoyageAIEmbedder
-
-    HAS_VOYAGE_EMBEDDER = True
-except ImportError:
-    HAS_VOYAGE_EMBEDDER = False
-
-try:
-    from graphiti_core.llm_client.azure_openai_client import AzureOpenAILLMClient
-
-    HAS_AZURE_LLM = True
-except ImportError:
-    HAS_AZURE_LLM = False
-
-try:
-    from graphiti_core.llm_client.anthropic_client import AnthropicClient
-
-    HAS_ANTHROPIC = True
-except ImportError:
-    HAS_ANTHROPIC = False
-
-try:
-    from graphiti_core.llm_client.gemini_client import GeminiClient
-
-    HAS_GEMINI = True
-except ImportError:
-    HAS_GEMINI = False
-
-try:
-    from graphiti_core.llm_client.groq_client import GroqClient
-
-    HAS_GROQ = True
-except ImportError:
-    HAS_GROQ = False
-
-
 def _validate_api_key(provider_name: str, api_key: str | None, logger) -> str:
     """Validate API key is present.
 
     Args:
-        provider_name: Name of the provider (e.g., 'OpenAI', 'Anthropic')
+        provider_name: Name of the provider (e.g., 'OpenAI')
         api_key: The API key to validate
         logger: Logger instance for output
 
@@ -102,7 +51,7 @@ def is_non_openai_provider(base_url: str | None) -> bool:
         return False
 
     # OpenAI's official endpoints
-    openai_domains = ['api.openai.com', 'openai.azure.com']
+    openai_domains = ['api.openai.com']
 
     # Check if base_url contains any official OpenAI domain
     return not any(domain in base_url for domain in openai_domains)
@@ -114,8 +63,7 @@ def reasoning_effort_for_model(model: str) -> str | None:
     Reasoning models (o1, o3, gpt-5 family) need an effort; non-reasoning models
     must not receive one. gpt-5.5 runs with reasoning off ('none') for lower
     cost/latency (comparable extraction quality); earlier reasoning models keep
-    the cheapest broadly-supported tier ('minimal'). Shared by the OpenAI and
-    Azure OpenAI factory branches so both providers select effort identically.
+    the cheapest broadly-supported tier ('minimal').
     """
     if not model.startswith(('o1', 'o3', 'gpt-5')):
         return None
@@ -177,123 +125,6 @@ class LLMClientFactory:
                         return OpenAIClient(config=llm_config, reasoning=effort, verbosity='low')
                     return OpenAIClient(config=llm_config)
 
-            case 'azure_openai':
-                if not HAS_AZURE_LLM:
-                    raise ValueError(
-                        'Azure OpenAI LLM client not available in current graphiti-core version'
-                    )
-                if not config.providers.azure_openai:
-                    raise ValueError('Azure OpenAI provider configuration not found')
-                azure_config = config.providers.azure_openai
-
-                if not azure_config.api_url:
-                    raise ValueError('Azure OpenAI API URL is required')
-
-                # Currently using API key authentication
-                # TODO: Add Azure AD authentication support for v1 API compatibility
-                api_key = azure_config.api_key
-                _validate_api_key('Azure OpenAI', api_key, logger)
-
-                # Azure OpenAI should use the standard AsyncOpenAI client with v1 compatibility endpoint
-                # See: https://github.com/getzep/graphiti README Azure OpenAI section
-                from openai import AsyncOpenAI
-
-                # Ensure the base_url ends with /openai/v1/ for Azure v1 compatibility
-                base_url = azure_config.api_url
-                if not base_url.endswith('/'):
-                    base_url += '/'
-                if not base_url.endswith('openai/v1/'):
-                    base_url += 'openai/v1/'
-
-                azure_client = AsyncOpenAI(
-                    base_url=base_url,
-                    api_key=api_key,
-                )
-
-                # Then create the LLMConfig
-                from graphiti_core.llm_client.config import LLMConfig as CoreLLMConfig
-
-                llm_config = CoreLLMConfig(
-                    api_key=api_key,
-                    base_url=base_url,
-                    model=config.model,
-                    # None is intentional for reasoning models; core LLMConfig stores it
-                    # verbatim and downstream clients omit temperature when it is None.
-                    temperature=config.temperature,  # type: ignore[arg-type]
-                    max_tokens=config.max_tokens,
-                )
-
-                # Apply the same model-tied reasoning effort as the OpenAI branch
-                # (e.g. a gpt-5.5 Azure deployment runs with reasoning off).
-                effort = reasoning_effort_for_model(config.model)
-                return AzureOpenAILLMClient(
-                    azure_client=azure_client,
-                    config=llm_config,
-                    max_tokens=config.max_tokens,
-                    reasoning=effort,
-                    verbosity='low' if effort is not None else None,
-                )
-
-            case 'anthropic':
-                if not HAS_ANTHROPIC:
-                    raise ValueError(
-                        'Anthropic client not available in current graphiti-core version'
-                    )
-                if not config.providers.anthropic:
-                    raise ValueError('Anthropic provider configuration not found')
-
-                api_key = config.providers.anthropic.api_key
-                _validate_api_key('Anthropic', api_key, logger)
-
-                llm_config = GraphitiLLMConfig(
-                    api_key=api_key,
-                    model=config.model,
-                    # None is intentional for reasoning models; core LLMConfig stores it
-                    # verbatim and downstream clients omit temperature when it is None.
-                    temperature=config.temperature,  # type: ignore[arg-type]
-                    max_tokens=config.max_tokens,
-                )
-                return AnthropicClient(config=llm_config)
-
-            case 'gemini':
-                if not HAS_GEMINI:
-                    raise ValueError('Gemini client not available in current graphiti-core version')
-                if not config.providers.gemini:
-                    raise ValueError('Gemini provider configuration not found')
-
-                api_key = config.providers.gemini.api_key
-                _validate_api_key('Gemini', api_key, logger)
-
-                llm_config = GraphitiLLMConfig(
-                    api_key=api_key,
-                    model=config.model,
-                    # None is intentional for reasoning models; core LLMConfig stores it
-                    # verbatim and downstream clients omit temperature when it is None.
-                    temperature=config.temperature,  # type: ignore[arg-type]
-                    max_tokens=config.max_tokens,
-                )
-                return GeminiClient(config=llm_config)
-
-            case 'groq':
-                if not HAS_GROQ:
-                    raise ValueError('Groq client not available in current graphiti-core version')
-                if not config.providers.groq:
-                    raise ValueError('Groq provider configuration not found')
-
-                api_key = config.providers.groq.api_key
-                _validate_api_key('Groq', api_key, logger)
-
-                llm_config = GraphitiLLMConfig(
-                    api_key=api_key,
-                    base_url=config.providers.groq.api_url,
-                    model=config.model,
-                    # None is intentional for reasoning models; core LLMConfig stores it
-                    # verbatim and downstream clients omit temperature when it is None.
-                    temperature=config.temperature,  # type: ignore[arg-type]
-                    max_tokens=config.max_tokens,
-                )
-                return GroqClient(config=llm_config)
-
             case _:
                 raise ValueError(f'Unsupported LLM provider: {provider}')
 
@@ -328,84 +159,6 @@ class EmbedderFactory:
                 )
                 return OpenAIEmbedder(config=embedder_config)
 
-            case 'azure_openai':
-                if not HAS_AZURE_EMBEDDER:
-                    raise ValueError(
-                        'Azure OpenAI embedder not available in current graphiti-core version'
-                    )
-                if not config.providers.azure_openai:
-                    raise ValueError('Azure OpenAI provider configuration not found')
-                azure_config = config.providers.azure_openai
-
-                if not azure_config.api_url:
-                    raise ValueError('Azure OpenAI API URL is required')
-
-                # Currently using API key authentication
-                # TODO: Add Azure AD authentication support for v1 API compatibility
-                api_key = azure_config.api_key
-                _validate_api_key('Azure OpenAI Embedder', api_key, logger)
-
-                # Azure OpenAI should use the standard AsyncOpenAI client with v1 compatibility endpoint
-                # See: https://github.com/getzep/graphiti README Azure OpenAI section
-                from openai import AsyncOpenAI
-
-                # Ensure the base_url ends with /openai/v1/ for Azure v1 compatibility
-                base_url = azure_config.api_url
-                if not base_url.endswith('/'):
-                    base_url += '/'
-                if not base_url.endswith('openai/v1/'):
-                    base_url += 'openai/v1/'
-
-                azure_client = AsyncOpenAI(
-                    base_url=base_url,
-                    api_key=api_key,
-                )
-
-                return AzureOpenAIEmbedderClient(
-                    azure_client=azure_client,
-                    model=config.model or 'text-embedding-3-small',
-                )
-
-            case 'gemini':
-                if not HAS_GEMINI_EMBEDDER:
-                    raise ValueError(
-                        'Gemini embedder not available in current graphiti-core version'
-                    )
-                if not config.providers.gemini:
-                    raise ValueError('Gemini provider configuration not found')
-
-                api_key = config.providers.gemini.api_key
-                _validate_api_key('Gemini Embedder', api_key, logger)
-
-                from graphiti_core.embedder.gemini import GeminiEmbedderConfig
-
-                gemini_config = GeminiEmbedderConfig(
-                    api_key=api_key,
-                    embedding_model=config.model or 'models/text-embedding-004',
-                    embedding_dim=config.dimensions or 768,
-                )
-                return GeminiEmbedder(config=gemini_config)
-
-            case 'voyage':
-                if not HAS_VOYAGE_EMBEDDER:
-                    raise ValueError(
-                        'Voyage embedder not available in current graphiti-core version'
-                    )
-                if not config.providers.voyage:
-                    raise ValueError('Voyage provider configuration not found')
-
-                api_key = config.providers.voyage.api_key
-                _validate_api_key('Voyage Embedder', api_key, logger)
-
-                from graphiti_core.embedder.voyage import VoyageAIEmbedderConfig
-
-                voyage_config = VoyageAIEmbedderConfig(
-                    api_key=api_key,
-                    embedding_model=config.model or 'voyage-3',
-                    embedding_dim=config.dimensions or 1024,
-                )
-                return VoyageAIEmbedder(config=voyage_config)
-
             case _:
                 raise ValueError(f'Unsupported Embedder provider: {provider}')
 
@@ -431,7 +184,7 @@ class CrossEncoderFactory:
             if reranker is not None:
                 return reranker
 
-        # No provider reranker available (e.g. Anthropic LLM + Voyage embedder), so use the
+        # No provider reranker available, so use the
         # local BGE cross-encoder, which needs no API key.
         logger.warning(
             'No provider reranker available, using local BGERerankerClient '
@@ -446,7 +199,7 @@ class CrossEncoderFactory:
                 "Install the MCP server's 'providers' extra (uv sync --extra providers), "
                 "install graphiti-core's 'sentence-transformers' extra "
                 "(pip install 'graphiti-core[sentence-transformers]'), or configure the "
-                'LLM or embedder provider as OpenAI or Gemini with a valid API key.'
+                'LLM or embedder provider as OpenAI with a valid API key.'
             ) from e
 
         return BGERerankerClient()
@@ -474,40 +227,7 @@ class CrossEncoderFactory:
                     )
                 )
 
-            case 'azure_openai':
-                azure_config = config.providers.azure_openai
-                if not azure_config or not azure_config.api_url:
-                    return None
-                from openai import AsyncOpenAI
-
-                base_url = azure_config.api_url
-                if not base_url.endswith('/'):
-                    base_url += '/'
-                if not base_url.endswith('openai/v1/'):
-                    base_url += 'openai/v1/'
-                from graphiti_core.cross_encoder.openai_reranker_client import (
-                    OpenAIRerankerClient,
-                )
-
-                logger.info(f'Using OpenAIRerankerClient (Azure) from {source} provider')
-                return OpenAIRerankerClient(
-                    client=AsyncOpenAI(base_url=base_url, api_key=azure_config.api_key)
-                )
-
-            case 'gemini':
-                if not config.providers.gemini:
-                    return None
-                from graphiti_core.cross_encoder.gemini_reranker_client import (
-                    GeminiRerankerClient,
-                )
-
-                logger.info(f'Using GeminiRerankerClient from {source} provider')
-                return GeminiRerankerClient(
-                    config=GraphitiLLMConfig(api_key=config.providers.gemini.api_key)
-                )
-
             case _:
-                # anthropic, groq, voyage etc. have no native reranker in graphiti-core.
                 return None
 
 

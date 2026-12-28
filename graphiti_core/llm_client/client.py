@@ -271,12 +271,6 @@ class LLMClient(ABC):
         class_name = self.__class__.__name__.lower()
         if 'openai' in class_name:
             return 'openai'
-        elif 'anthropic' in class_name:
-            return 'anthropic'
-        elif 'gemini' in class_name:
-            return 'gemini'
-        elif 'groq' in class_name:
-            return 'groq'
         else:
             return 'unknown'
 

@@ -24,7 +24,7 @@ from dotenv import load_dotenv
 
 from examples.wizard_of_oz.parser import get_wizard_of_oz_messages
 from graphiti_core import Graphiti
-from graphiti_core.llm_client.anthropic_client import AnthropicClient
+from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.utils.maintenance.graph_data_operations import clear_data
 
@@ -58,7 +58,7 @@ def setup_logging():
 
 async def main():
     setup_logging()
-    llm_client = AnthropicClient(LLMConfig(api_key=os.environ.get('ANTHROPIC_API_KEY')))
+    llm_client = OpenAIGenericClient(LLMConfig(base_url=os.environ['LOCAL_MODEL_URL'], model=os.environ['LOCAL_MODEL']))
     client = Graphiti(neo4j_uri, neo4j_user, neo4j_password, llm_client)
     messages = get_wizard_of_oz_messages()
     print(messages)

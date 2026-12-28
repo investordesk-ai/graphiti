@@ -72,3 +72,6 @@ docstring-code-format = true
 include = ["."]
 pythonVersion = "3.10"
 typeCheckingMode = "standard"
+
+[tool.uv.sources]
+graphiti-core = { path = "..", editable = true }

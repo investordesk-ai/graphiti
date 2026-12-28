@@ -17,7 +17,7 @@ UNIT_TESTS = [
     'tests/driver/test_neo4j_mention_replay.py', 'tests/driver/test_neo4j_episode_ops.py',
     'tests/utils/maintenance/test_bulk_utils.py', 'tests/llm_client/test_response_recovery.py',
     'tests/llm_client/test_errors.py', 'tests/llm_client/test_openai_client.py',
-    'tests/llm_client/test_azure_openai_client.py', 'tests/utils/maintenance/test_edge_batch_recovery.py',
+    'tests/llm_client/test_local_reasoning.py', 'tests/utils/maintenance/test_edge_batch_recovery.py',
     'tests/utils/maintenance/test_semantic_recovery.py', 'tests/utils/maintenance/test_temporal_recovery.py',
     'tests/utils/maintenance/test_node_operations.py', 'tests/utils/maintenance/test_edge_operations.py',
     'tests/utils/maintenance/test_graph_preparation.py', 'tests/utils/maintenance/test_bounded_edge_resolution.py',

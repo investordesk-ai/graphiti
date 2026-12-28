@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel
 
-from graphiti_core.llm_client.azure_openai_client import AzureOpenAILLMClient
+from graphiti_core.llm_client.openai_client import OpenAIClient
 from graphiti_core.llm_client.config import LLMConfig
 
 
@@ -45,7 +45,7 @@ class DummyBeta:
         self.chat = DummyChat()
 
 
-class DummyAzureClient:
+class DummyLocalClient:
     def __init__(self):
         self.responses = DummyResponses()
         self.chat = DummyChat()
@@ -58,9 +58,9 @@ class DummyResponseModel(BaseModel):
 
 @pytest.mark.asyncio
 async def test_structured_completion_strips_reasoning_for_unsupported_models():
-    dummy_client = DummyAzureClient()
-    client = AzureOpenAILLMClient(
-        azure_client=dummy_client,
+    dummy_client = DummyLocalClient()
+    client = OpenAIClient(
+        client=dummy_client,
         config=LLMConfig(),
         reasoning='minimal',
         verbosity='low',
@@ -76,13 +76,13 @@ async def test_structured_completion_strips_reasoning_for_unsupported_models():
         verbosity='low',
     )
 
-    # For non-reasoning models, uses beta.chat.completions.parse
-    assert len(dummy_client.beta.chat.completions.parse_calls) == 1
-    call_args = dummy_client.beta.chat.completions.parse_calls[0]
+    # For non-reasoning models, uses responses.parse
+    assert len(dummy_client.responses.parse_calls) == 1
+    call_args = dummy_client.responses.parse_calls[0]
     assert call_args['model'] == 'gpt-4.1'
-    assert call_args['messages'] == []
-    assert call_args['max_tokens'] == 64
-    assert call_args['response_format'] is DummyResponseModel
+    assert call_args['input'] == []
+    assert call_args['max_output_tokens'] == 64
+    assert call_args['text_format'] is DummyResponseModel
     assert call_args['temperature'] == 0.4
     # Reasoning and verbosity parameters should not be passed for non-reasoning models
     assert 'reasoning' not in call_args
@@ -92,9 +92,9 @@ async def test_structured_completion_strips_reasoning_for_unsupported_models():
 
 @pytest.mark.asyncio
 async def test_reasoning_fields_forwarded_for_supported_models():
-    dummy_client = DummyAzureClient()
-    client = AzureOpenAILLMClient(
-        azure_client=dummy_client,
+    dummy_client = DummyLocalClient()
+    client = OpenAIClient(
+        client=dummy_client,
         config=LLMConfig(),
         reasoning='intense',
         verbosity='high',

@@ -58,6 +58,8 @@ class OpenAIClient(BaseOpenAIClient):
             config = LLMConfig()
 
         if client is None:
+            if not config.base_url or not config.base_url.strip():
+                raise ValueError('An explicit inference endpoint is required')
             self.client = AsyncOpenAI(api_key=config.api_key, base_url=config.base_url)
         else:
             self.client = client
@@ -99,7 +101,7 @@ class OpenAIClient(BaseOpenAIClient):
 
         # Only include reasoning and verbosity parameters for reasoning models.
         # 'auto' is resolved to a per-model effort (e.g. 'none' for gpt-5.5).
-        # Truthiness guard (matches the Azure client) skips both None and an
+        # Truthiness guard skips both None and an
         # empty string, so a stray reasoning='' never sends an invalid effort.
         effort = self._resolve_reasoning_effort(model, reasoning)
         if is_reasoning_model and effort:

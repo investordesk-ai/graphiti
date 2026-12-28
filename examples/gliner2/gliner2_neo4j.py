@@ -25,9 +25,9 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
 from graphiti_core import Graphiti
-from graphiti_core.embedder.gemini import GeminiEmbedder, GeminiEmbedderConfig
+from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
 from graphiti_core.llm_client.config import LLMConfig
-from graphiti_core.llm_client.gemini_client import GeminiClient
+from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 from graphiti_core.llm_client.gliner2_client import GLiNER2Client
 from graphiti_core.nodes import EpisodeType
 
@@ -120,37 +120,37 @@ async def main():
     # extraction, deduplication, and summarization.
     #################################################
 
-    # Create the Gemini client for reasoning tasks
-    gemini_client = GeminiClient(
+    # Create the local client for reasoning tasks
+    local_client = OpenAIGenericClient(
         config=LLMConfig(
-            api_key=os.environ.get('GOOGLE_API_KEY'),
-            model='gemini-2.5-flash-lite',
-            small_model='gemini-2.5-flash-lite',
+            base_url=os.environ['LOCAL_MODEL_URL'],
+            model=os.environ['LOCAL_MODEL'],
+            small_model=os.environ['LOCAL_MODEL'],
         ),
     )
 
     # Create the GLiNER2 hybrid client
     gliner2_client = GLiNER2Client(
         config=LLMConfig(model=gliner2_model),
-        llm_client=gemini_client,
+        llm_client=local_client,
         threshold=0.7,
     )
 
-    # Create the Gemini embedder
-    gemini_embedder = GeminiEmbedder(
-        config=GeminiEmbedderConfig(
-            api_key=os.environ.get('GOOGLE_API_KEY'),
-            embedding_model='gemini-embedding-001',
+    # Create the local embedder
+    local_embedder = OpenAIEmbedder(
+        config=OpenAIEmbedderConfig(
+            base_url=os.environ['LOCAL_MODEL_URL'],
+            embedding_model=os.environ['LOCAL_EMBEDDING_MODEL'],
         ),
     )
 
-    # Initialize Graphiti with the GLiNER2 hybrid client and Gemini embedder
+    # Initialize Graphiti with the GLiNER2 hybrid client and local embedder
     graphiti = Graphiti(
         neo4j_uri,
         neo4j_user,
         neo4j_password,
         llm_client=gliner2_client,
-        embedder=gemini_embedder,
+        embedder=local_embedder,
     )
 
     try:

@@ -43,9 +43,9 @@ DEFAULT_VERBOSITY = 'low'
 
 class BaseOpenAIClient(LLMClient):
     """
-    Base client class for OpenAI-compatible APIs (OpenAI and Azure OpenAI).
+    Base client class for OpenAI-compatible APIs.
 
-    This class contains shared logic for both OpenAI and Azure OpenAI clients,
+    This class contains shared logic for OpenAI-compatible clients,
     reducing code duplication while allowing for implementation-specific differences.
     """
 

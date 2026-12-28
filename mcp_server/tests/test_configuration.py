@@ -29,7 +29,7 @@ def test_config_loading():
     print(f'  - Group ID: {config.graphiti.group_id}')
 
     # Test environment variable override
-    os.environ['LLM__PROVIDER'] = 'anthropic'
+    os.environ['LLM__PROVIDER'] = 'local'
     os.environ['LLM__MODEL'] = 'claude-3-opus'
     config2 = GraphitiConfig()
 
@@ -69,18 +69,13 @@ def test_llm_factory(config: GraphitiConfig):
         print(f'⚠ Skipping LLM factory test (no API key configured for {config.llm.provider})')
 
     # Test switching providers
-    test_config = config.llm.model_copy()
-    test_config.provider = 'gemini'
-    if not test_config.providers.gemini:
-        from config.schema import GeminiProviderConfig
-
-        test_config.providers.gemini = GeminiProviderConfig(api_key='dummy_value_for_testing')
-    else:
-        test_config.providers.gemini.api_key = 'dummy_value_for_testing'
-
+    test_config = config.llm.model_copy(deep=True)
+    from config.schema import OpenAIProviderConfig
+    test_config.provider = 'openai'
+    test_config.providers.openai = OpenAIProviderConfig(api_key='dummy', api_url='http://localhost:8000/v1')
     try:
         client = LLMClientFactory.create(test_config)
-        print('✓ Factory supports provider switching (tested with Gemini)')
+        print('✓ Factory supports provider switching (compatible endpoint)')
     except Exception as e:
         print(f'✗ Factory provider switching failed: {e}')
 
@@ -155,11 +150,11 @@ def test_cli_override():
         transport = 'stdio'
         host = '127.0.0.1'
         port = 9999
-        llm_provider = 'anthropic'
+        llm_provider = 'local'
         model = 'claude-3-sonnet'
         temperature = 0.5
-        embedder_provider = 'voyage'
-        embedder_model = 'voyage-3'
+        embedder_provider = 'local'
+        embedder_model = 'local-embedding'
         database_provider = 'falkordb'
         group_id = 'test-group'
         user_id = 'test-user'

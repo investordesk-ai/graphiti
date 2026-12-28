@@ -10,11 +10,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent.parent / 'src'))
 
 from graphiti_core.llm_client import OpenAIClient
-from graphiti_core.llm_client.azure_openai_client import AzureOpenAILLMClient
 from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
 
 from config.schema import (
-    AzureOpenAIProviderConfig,
     LLMConfig,
     LLMProvidersConfig,
     OpenAIProviderConfig,
@@ -36,11 +34,10 @@ class TestIsNonOpenAIProvider:
             '',
             'https://api.openai.com/v1',
             'https://api.openai.com',
-            'https://my-resource.openai.azure.com',
         ],
     )
     def test_official_or_unset_is_openai(self, base_url):
-        """Unset, empty, or official OpenAI/Azure endpoints are treated as OpenAI."""
+        """Unset, empty, or official OpenAI endpoints are treated as OpenAI."""
         assert is_non_openai_provider(base_url) is False
 
     @pytest.mark.parametrize(
@@ -121,7 +118,7 @@ class TestLLMClientReasoningEffort:
 
 
 class TestReasoningEffortForModel:
-    """The shared effort selector used by both the OpenAI and Azure branches."""
+    """The shared effort selector used by the OpenAI branch."""
 
     @pytest.mark.parametrize(
         ('model', 'expected'),
@@ -139,30 +136,3 @@ class TestReasoningEffortForModel:
     )
     def test_effort_selection(self, model, expected):
         assert reasoning_effort_for_model(model) == expected
-
-
-class TestAzureReasoningEffort:
-    """The Azure OpenAI branch applies the same model-tied reasoning effort."""
-
-    @staticmethod
-    def _config(model: str) -> LLMConfig:
-        return LLMConfig(
-            provider='azure_openai',
-            model=model,
-            providers=LLMProvidersConfig(
-                azure_openai=AzureOpenAIProviderConfig(
-                    api_key='test-key',
-                    api_url='https://example.openai.azure.com',
-                )
-            ),
-        )
-
-    def test_azure_gpt_5_5_uses_reasoning_none(self):
-        client = LLMClientFactory.create(self._config('gpt-5.5'))
-        assert isinstance(client, AzureOpenAILLMClient)
-        assert client.reasoning == 'none'
-
-    def test_azure_non_reasoning_model_sends_no_effort(self):
-        client = LLMClientFactory.create(self._config('gpt-4.1'))
-        assert isinstance(client, AzureOpenAILLMClient)
-        assert client.reasoning is None

@@ -77,9 +77,6 @@ else:
 # - OpenAI Tier 2:            60 RPM   -> SEMAPHORE_LIMIT=5-8
 # - OpenAI Tier 3:           500 RPM   -> SEMAPHORE_LIMIT=10-15
 # - OpenAI Tier 4:         5,000 RPM   -> SEMAPHORE_LIMIT=20-50
-# - Anthropic (default):     50 RPM   -> SEMAPHORE_LIMIT=5-8
-# - Anthropic (high tier): 1,000 RPM   -> SEMAPHORE_LIMIT=15-30
-# - Azure OpenAI (varies):  Consult your quota -> adjust accordingly
 #
 # SYMPTOMS:
 # - Too high: 429 rate limit errors, increased costs from parallel processing
@@ -90,7 +87,7 @@ else:
 # - Monitor episode processing times
 # - Check LLM provider dashboard for actual request rates
 #
-# DEFAULT: 10 (suitable for OpenAI Tier 3, mid-tier Anthropic)
+# DEFAULT: 10 (suitable for OpenAI Tier 3)
 SEMAPHORE_LIMIT = int(os.getenv('SEMAPHORE_LIMIT', 10))
 
 
@@ -1132,12 +1129,12 @@ async def initialize_server() -> ServerConfig:
     # Provider selection arguments
     parser.add_argument(
         '--llm-provider',
-        choices=['openai', 'azure_openai', 'anthropic', 'gemini', 'groq'],
+        choices=['openai'],
         help='LLM provider to use',
     )
     parser.add_argument(
         '--embedder-provider',
-        choices=['openai', 'azure_openai', 'gemini', 'voyage'],
+        choices=['openai'],
         help='Embedder provider to use',
     )
     parser.add_argument(

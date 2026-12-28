@@ -12,21 +12,17 @@ import pytest
 # Add the src directory to the path (mirrors the other factory tests)
 sys.path.insert(0, str(Path(__file__).parent.parent / 'src'))
 
-from graphiti_core.cross_encoder.gemini_reranker_client import GeminiRerankerClient
 from graphiti_core.cross_encoder.openai_reranker_client import OpenAIRerankerClient
 
 import graphiti_mcp_server
 from config.schema import (
-    AnthropicProviderConfig,
     DatabaseConfig,
     EmbedderConfig,
     EmbedderProvidersConfig,
-    GeminiProviderConfig,
     GraphitiConfig,
     LLMConfig,
     LLMProvidersConfig,
     OpenAIProviderConfig,
-    VoyageProviderConfig,
 )
 from services.factories import CrossEncoderFactory
 
@@ -37,35 +33,33 @@ class TestCrossEncoderFactory:
     def test_openai_llm_uses_openai_reranker(self):
         llm = LLMConfig(
             provider='openai',
-            providers=LLMProvidersConfig(openai=OpenAIProviderConfig(api_key='test-key')),
+            providers=LLMProvidersConfig(openai=OpenAIProviderConfig(api_key='test-key', api_url='http://localhost:8000/v1')),
         )
         embedder = EmbedderConfig(
             provider='openai',
-            providers=EmbedderProvidersConfig(openai=OpenAIProviderConfig(api_key='test-key')),
+            providers=EmbedderProvidersConfig(openai=OpenAIProviderConfig(api_key='test-key', api_url='http://localhost:8000/v1')),
         )
         assert isinstance(CrossEncoderFactory.create(llm, embedder), OpenAIRerankerClient)
 
-    def test_anthropic_llm_falls_back_to_gemini_embedder(self):
-        # Anthropic has no native reranker, so the factory should pick up the Gemini embedder's
-        # key instead of defaulting to OpenAIRerankerClient (which would need OPENAI_API_KEY).
+    def test_unknown_llm_falls_back_to_compatible_embedder(self):
         llm = LLMConfig(
-            provider='anthropic',
-            providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+            provider='unknown',
+            providers=LLMProvidersConfig(),
         )
         embedder = EmbedderConfig(
-            provider='gemini',
-            providers=EmbedderProvidersConfig(gemini=GeminiProviderConfig(api_key='test-key')),
+            provider='openai',
+            providers=EmbedderProvidersConfig(openai=OpenAIProviderConfig(api_key='test-key', api_url='http://localhost:8000/v1')),
         )
-        assert isinstance(CrossEncoderFactory.create(llm, embedder), GeminiRerankerClient)
+        assert isinstance(CrossEncoderFactory.create(llm, embedder), OpenAIRerankerClient)
 
     def test_missing_local_reranker_dependency_is_actionable(self, monkeypatch, caplog):
         llm = LLMConfig(
-            provider='anthropic',
-            providers=LLMProvidersConfig(anthropic=AnthropicProviderConfig(api_key='test-key')),
+            provider='unknown',
+            providers=LLMProvidersConfig(),
         )
         embedder = EmbedderConfig(
-            provider='voyage',
-            providers=EmbedderProvidersConfig(voyage=VoyageProviderConfig(api_key='test-key')),
+            provider='unknown',
+            providers=EmbedderProvidersConfig(),
         )
         real_import = builtins.__import__
 

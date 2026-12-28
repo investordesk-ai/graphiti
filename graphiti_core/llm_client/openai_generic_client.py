@@ -95,6 +95,12 @@ class OpenAIGenericClient(LLMClient):
         self.structured_output_mode: StructuredOutputMode = structured_output_mode
 
         if client is None:
+            if not config.base_url or not config.base_url.strip():
+                raise ValueError('An explicit inference endpoint is required')
+            if not config.base_url or not config.base_url.strip():
+                raise ValueError('An explicit inference endpoint is required')
+            if not config.base_url or not config.base_url.strip():
+                raise ValueError('An explicit inference endpoint is required')
             self.client = AsyncOpenAI(api_key=config.api_key, base_url=config.base_url)
         else:
             self.client = client

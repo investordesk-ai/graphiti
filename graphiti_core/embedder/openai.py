@@ -16,7 +16,7 @@ limitations under the License.
 
 from collections.abc import Iterable
 
-from openai import AsyncAzureOpenAI, AsyncOpenAI
+from openai import AsyncOpenAI
 from openai.types import EmbeddingModel
 
 from .client import EmbedderClient, EmbedderConfig
@@ -34,13 +34,13 @@ class OpenAIEmbedder(EmbedderClient):
     """
     OpenAI Embedder Client
 
-    This client supports both AsyncOpenAI and AsyncAzureOpenAI clients.
+    This client supports AsyncOpenAI clients.
     """
 
     def __init__(
         self,
         config: OpenAIEmbedderConfig | None = None,
-        client: AsyncOpenAI | AsyncAzureOpenAI | None = None,
+        client: AsyncOpenAI | None = None,
     ):
         if config is None:
             config = OpenAIEmbedderConfig()
@@ -49,6 +49,8 @@ class OpenAIEmbedder(EmbedderClient):
         if client is not None:
             self.client = client
         else:
+            if not config.base_url or not config.base_url.strip():
+                raise ValueError('An explicit inference endpoint is required')
             self.client = AsyncOpenAI(api_key=config.api_key, base_url=config.base_url)
 
     async def create(

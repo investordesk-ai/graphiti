@@ -14,14 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-azure = [
-    "azure-identity>=1.25.3",
-]
 providers = [
-    "google-genai>=2.8.0",
-    "anthropic>=0.107.1",
-    "groq>=1.2.0",
-    "voyageai>=0.3.7",
     "sentence-transformers>=3.2.1",
 ]
 
@@ -71,3 +64,6 @@ dev = [
     "pytest-xdist>=3.8.0",
     "ruff>=0.15.16",
 ]
+
+[tool.uv.sources]
+graphiti-core = { path = "..", editable = true }
