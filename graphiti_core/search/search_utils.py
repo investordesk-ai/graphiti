@@ -461,24 +461,25 @@ async def edge_bfs_search(
                 + get_entity_edge_return_query(driver.provider)
                 + " ORDER BY position ASC"
             ) # query
-        query = (
-            f"""
-            UNWIND $bfs_origin_node_uuids AS origin_uuid
-            MATCH path = (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{bfs_max_depth}]->(:Entity)
-            UNWIND relationships(path) AS rel
-            WITH rel AS e, startNode(rel) AS n, endNode(rel) AS m
-            WHERE type(e) = 'RELATES_TO'
-            WITH e, n, m
-            """
-            + filter_query
-            + """
-            RETURN DISTINCT
-            """
-            + get_entity_edge_return_query(driver.provider)
-            + """
-            LIMIT $limit
-            """
-        )
+        else:
+            query = (
+                f"""
+                UNWIND $bfs_origin_node_uuids AS origin_uuid
+                MATCH path = (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{bfs_max_depth}]->(:Entity)
+                UNWIND relationships(path) AS rel
+                WITH rel AS e, startNode(rel) AS n, endNode(rel) AS m
+                WHERE type(e) = 'RELATES_TO'
+                WITH e, n, m
+                """
+                + filter_query
+                + """
+                RETURN DISTINCT
+                """
+                + get_entity_edge_return_query(driver.provider)
+                + """
+                LIMIT $limit
+                """
+            )
 
         records, _, _ = await driver.execute_query(
             query,
