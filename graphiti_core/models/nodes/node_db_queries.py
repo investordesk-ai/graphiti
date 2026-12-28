@@ -29,13 +29,6 @@ def _validate_entity_labels(labels: str | list[str]) -> list[str]:
 
 def get_episode_node_save_query(provider: GraphProvider) -> str:
     match provider:
-        case GraphProvider.NEPTUNE:
-            return """
-                MERGE (n:Episodic {uuid: $uuid})
-                SET n = {uuid: $uuid, name: $name, group_id: $group_id, source_description: $source_description, source: $source, content: $content,
-                entity_edges: join([x IN coalesce($entity_edges, []) | toString(x) ], '|'), created_at: $created_at, valid_at: $valid_at}
-                RETURN n.uuid AS uuid
-            """
         case GraphProvider.KUZU:
             return """
                 MERGE (n:Episodic {uuid: $uuid})
@@ -68,15 +61,6 @@ def get_episode_node_save_query(provider: GraphProvider) -> str:
 
 def get_episode_node_save_bulk_query(provider: GraphProvider) -> str:
     match provider:
-        case GraphProvider.NEPTUNE:
-            return """
-                UNWIND $episodes AS episode
-                MERGE (n:Episodic {uuid: episode.uuid})
-                SET n = {uuid: episode.uuid, name: episode.name, group_id: episode.group_id, source_description: episode.source_description,
-                    source: episode.source, content: episode.content,
-                entity_edges: join([x IN coalesce(episode.entity_edges, []) | toString(x) ], '|'), created_at: episode.created_at, valid_at: episode.valid_at}
-                RETURN n.uuid AS uuid
-            """
         case GraphProvider.KUZU:
             return """
                 MERGE (n:Episodic {uuid: $uuid})
@@ -121,20 +105,9 @@ EPISODIC_NODE_RETURN = """
     e.entity_edges AS entity_edges
 """
 
-EPISODIC_NODE_RETURN_NEPTUNE = """
-    e.content AS content,
-    e.created_at AS created_at,
-    e.valid_at AS valid_at,
-    e.uuid AS uuid,
-    e.name AS name,
-    e.group_id AS group_id,
-    e.source_description AS source_description,
-    e.source AS source,
-    split(e.entity_edges, ",") AS entity_edges
-"""
 
 
-def get_entity_node_save_query(provider: GraphProvider, labels: str, has_aoss: bool = False) -> str:
+def get_entity_node_save_query(provider: GraphProvider, labels: str) -> str:
     validated_labels = _validate_entity_labels(labels)
     labels = ':'.join(validated_labels)
 
@@ -161,22 +134,9 @@ def get_entity_node_save_query(provider: GraphProvider, labels: str, has_aoss: b
                 WITH n
                 RETURN n.uuid AS uuid
             """
-        case GraphProvider.NEPTUNE:
-            label_subquery = ''
-            for label in validated_labels:
-                label_subquery += f' SET n:{label}\n'
-            return f"""
-                MERGE (n:Entity {{uuid: $entity_data.uuid}})
-                {label_subquery}
-                SET n = removeKeyFromMap(removeKeyFromMap($entity_data, "labels"), "name_embedding")
-                SET n.name_embedding = join([x IN coalesce($entity_data.name_embedding, []) | toString(x) ], ",")
-                RETURN n.uuid AS uuid
-            """
         case _:
             save_embedding_query = (
                 'WITH n CALL db.create.setNodeVectorProperty(n, "name_embedding", $entity_data.name_embedding)'
-                if not has_aoss
-                else ''
             )
             return (
                 f"""
@@ -192,7 +152,7 @@ def get_entity_node_save_query(provider: GraphProvider, labels: str, has_aoss: b
 
 
 def get_entity_node_save_bulk_query(
-    provider: GraphProvider, nodes: list[dict], has_aoss: bool = False
+    provider: GraphProvider, nodes: list[dict]
 ) -> str | Any:
     for node in nodes:
         _validate_entity_labels(node.get('labels', []))
@@ -217,23 +177,6 @@ def get_entity_node_save_bulk_query(
                         )
                     )
             return queries
-        case GraphProvider.NEPTUNE:
-            queries = []
-            for node in nodes:
-                labels = ''
-                for label in node['labels']:
-                    labels += f' SET n:{label}\n'
-                queries.append(
-                    f"""
-                        UNWIND $nodes AS node
-                        MERGE (n:Entity {{uuid: node.uuid}})
-                        {labels}
-                        SET n = removeKeyFromMap(removeKeyFromMap(node, "labels"), "name_embedding")
-                        SET n.name_embedding = join([x IN coalesce(node.name_embedding, []) | toString(x) ], ",")
-                        RETURN n.uuid AS uuid
-                    """
-                )
-            return queries
         case GraphProvider.KUZU:
             return """
                 MERGE (n:Entity {uuid: $uuid})
@@ -250,8 +193,6 @@ def get_entity_node_save_bulk_query(
         case _:  # Neo4j
             save_embedding_query = (
                 'WITH n, node CALL db.create.setNodeVectorProperty(n, "name_embedding", node.name_embedding)'
-                if not has_aoss
-                else ''
             )
             return (
                 """
@@ -299,13 +240,6 @@ def get_community_node_save_query(provider: GraphProvider) -> str:
                 SET n = {uuid: $uuid, name: $name, group_id: $group_id, summary: $summary, created_at: $created_at, name_embedding: vecf32($name_embedding)}
                 RETURN n.uuid AS uuid
             """
-        case GraphProvider.NEPTUNE:
-            return """
-                MERGE (n:Community {uuid: $uuid})
-                SET n = {uuid: $uuid, name: $name, group_id: $group_id, summary: $summary, created_at: $created_at}
-                SET n.name_embedding = join([x IN coalesce($name_embedding, []) | toString(x) ], ",")
-                RETURN n.uuid AS uuid
-            """
         case GraphProvider.KUZU:
             return """
                 MERGE (n:Community {uuid: $uuid})
@@ -335,14 +269,6 @@ COMMUNITY_NODE_RETURN = """
     c.summary AS summary
 """
 
-COMMUNITY_NODE_RETURN_NEPTUNE = """
-    n.uuid AS uuid,
-    n.name AS name,
-    [x IN split(n.name_embedding, ",") | toFloat(x)] AS name_embedding,
-    n.group_id AS group_id,
-    n.summary AS summary,
-    n.created_at AS created_at
-"""
 
 
 def get_saga_node_save_query(provider: GraphProvider) -> str:
@@ -361,7 +287,7 @@ def get_saga_node_save_query(provider: GraphProvider) -> str:
                     n.last_summarized_episode_valid_at = $last_summarized_episode_valid_at
                 RETURN n.uuid AS uuid
             """
-        case _:  # Neo4j, FalkorDB, Neptune
+        case _:  # Neo4j, FalkorDB
             return """
                 MERGE (n:Saga {uuid: $uuid})
                 SET n = {uuid: $uuid, name: $name, group_id: $group_id, created_at: $created_at, summary: $summary, first_episode_uuid: $first_episode_uuid, last_episode_uuid: $last_episode_uuid, last_summarized_at: $last_summarized_at, last_summarized_episode_valid_at: $last_summarized_episode_valid_at}
@@ -370,18 +296,6 @@ def get_saga_node_save_query(provider: GraphProvider) -> str:
 
 
 SAGA_NODE_RETURN = """
-    s.uuid AS uuid,
-    s.name AS name,
-    s.group_id AS group_id,
-    s.created_at AS created_at,
-    s.summary AS summary,
-    s.first_episode_uuid AS first_episode_uuid,
-    s.last_episode_uuid AS last_episode_uuid,
-    s.last_summarized_at AS last_summarized_at,
-    s.last_summarized_episode_valid_at AS last_summarized_episode_valid_at
-"""
-
-SAGA_NODE_RETURN_NEPTUNE = """
     s.uuid AS uuid,
     s.name AS name,
     s.group_id AS group_id,

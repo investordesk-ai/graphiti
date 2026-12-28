@@ -31,7 +31,6 @@ jobs:
       - name: Run unit tests (no external dependencies)
         env:
           PYTHONPATH: ${{ github.workspace }}
-          DISABLE_NEPTUNE: 1
           DISABLE_NEO4J: 1
           DISABLE_FALKORDB: 1
           DISABLE_KUZU: 1
@@ -104,7 +103,6 @@ jobs:
           NEO4J_PASSWORD: testpass
           FALKORDB_HOST: 127.0.0.1
           FALKORDB_PORT: 6379
-          DISABLE_NEPTUNE: 1
         run: |
           uv run pytest \
             tests/test_graphiti_mock.py \

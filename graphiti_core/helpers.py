@@ -50,7 +50,7 @@ CHUNK_MIN_TOKENS = int(os.getenv('CHUNK_MIN_TOKENS', 1000))
 # For JSON: elements per 1000 tokens > threshold * 1000 (e.g., 0.15 = 150 elements/1000 tokens)
 # For Text: capitalized words per 1000 tokens > threshold * 500 (e.g., 0.15 = 75 caps/1000 tokens)
 # Higher values = more conservative (less chunking), targets P95+ density cases
-# Examples that trigger chunking at 0.15: AWS cost data (12mo), bulk data imports, entity-dense JSON
+# Examples that trigger chunking at 0.15: Infrastructure cost data (12mo), bulk data imports, entity-dense JSON
 # Examples that DON'T chunk at 0.15: meeting transcripts, news articles, documentation
 CHUNK_DENSITY_THRESHOLD = float(os.getenv('CHUNK_DENSITY_THRESHOLD', 0.15))
 

@@ -15,7 +15,7 @@ Graphiti is a Python framework for building temporally-aware knowledge graphs de
 ### Key Architecture
 
 - `graphiti_core/graphiti.py` — Main `Graphiti` class orchestrating all functionality
-- `graphiti_core/driver/` — Database drivers (Neo4j, FalkorDB, Kuzu, Neptune)
+- `graphiti_core/driver/` — Database drivers (Neo4j, FalkorDB, Kuzu)
 - `graphiti_core/llm_client/` — LLM provider clients
 - `graphiti_core/embedder/` — Embedding provider clients
 - `graphiti_core/search/` — Hybrid search implementation

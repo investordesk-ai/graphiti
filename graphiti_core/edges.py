@@ -348,11 +348,6 @@ class EntityEdge(Edge):
             RETURN e.fact_embedding AS fact_embedding
         """
 
-        if driver.provider == GraphProvider.NEPTUNE:
-            query = """
-                MATCH (n:Entity)-[e:RELATES_TO {uuid: $uuid}]->(m:Entity)
-                RETURN [x IN split(e.fact_embedding, ",") | toFloat(x)] as fact_embedding
-            """
 
         if driver.provider == GraphProvider.KUZU:
             query = """

@@ -36,11 +36,8 @@ from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.helpers import parse_db_date, validate_node_labels
 from graphiti_core.models.nodes.node_db_queries import (
     COMMUNITY_NODE_RETURN,
-    COMMUNITY_NODE_RETURN_NEPTUNE,
     EPISODIC_NODE_RETURN,
-    EPISODIC_NODE_RETURN_NEPTUNE,
     SAGA_NODE_RETURN,
-    SAGA_NODE_RETURN_NEPTUNE,
     get_community_node_save_query,
     get_entity_node_return_query,
     get_entity_node_save_query,
@@ -155,7 +152,7 @@ class Node(BaseModel, ABC):
                     """,
                     uuid=self.uuid,
                 )
-            case _:  # FalkorDB, Neptune
+            case _:  # FalkorDB
                 for label in ['Entity', 'Episodic', 'Community']:
                     await driver.execute_query(
                         f"""
@@ -224,7 +221,7 @@ class Node(BaseModel, ABC):
                     """,
                     group_id=group_id,
                 )
-            case _:  # FalkorDB, Neptune
+            case _:  # FalkorDB
                 for label in ['Entity', 'Episodic', 'Community']:
                     await driver.execute_query(
                         f"""
@@ -283,7 +280,7 @@ class Node(BaseModel, ABC):
                     """,
                     uuids=uuids,
                 )
-            case _:  # Neo4J, Neptune
+            case _:  # Neo4J
                 async with driver.session() as session:
                     # Collect all edge UUIDs before deleting nodes
                     await session.run(
@@ -375,9 +372,7 @@ class EpisodicNode(Node):
             RETURN
             """
             + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
+                EPISODIC_NODE_RETURN
             ),
             uuid=uuid,
             routing_='r',
@@ -407,9 +402,7 @@ class EpisodicNode(Node):
             RETURN DISTINCT
             """
             + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
+                EPISODIC_NODE_RETURN
             ),
             uuids=uuids,
             routing_='r',
@@ -448,9 +441,7 @@ class EpisodicNode(Node):
             RETURN DISTINCT
             """
             + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
+                EPISODIC_NODE_RETURN
             )
             + """
             ORDER BY uuid DESC
@@ -484,9 +475,7 @@ class EpisodicNode(Node):
             RETURN DISTINCT
             """
             + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
+                EPISODIC_NODE_RETURN
             ),
             entity_node_uuid=entity_node_uuid,
             routing_='r',
@@ -572,17 +561,10 @@ class EntityNode(Node):
             except NotImplementedError:
                 pass
 
-        if driver.provider == GraphProvider.NEPTUNE:
-            query: LiteralString = """
-                MATCH (n:Entity {uuid: $uuid})
-                RETURN [x IN split(n.name_embedding, ",") | toFloat(x)] as name_embedding
-            """
-
-        else:
-            query: LiteralString = """
-                MATCH (n:Entity {uuid: $uuid})
-                RETURN n.name_embedding AS name_embedding
-            """
+        query: LiteralString = """
+            MATCH (n:Entity {uuid: $uuid})
+            RETURN n.name_embedding AS name_embedding
+        """
         records, _, _ = await driver.execute_query(
             query,
             uuid=self.uuid,
@@ -746,11 +728,6 @@ class CommunityNode(Node):
             except NotImplementedError:
                 pass
 
-        if driver.provider == GraphProvider.NEPTUNE:
-            await driver.save_to_aoss(  # pyright: ignore reportAttributeAccessIssue
-                'communities',
-                [{'name': self.name, 'uuid': self.uuid, 'group_id': self.group_id}],
-            )
         result = await driver.execute_query(
             get_community_node_save_query(driver.provider),  # type: ignore
             uuid=self.uuid,
@@ -790,16 +767,10 @@ class CommunityNode(Node):
             except NotImplementedError:
                 pass
 
-        if driver.provider == GraphProvider.NEPTUNE:
-            query: LiteralString = """
-                MATCH (c:Community {uuid: $uuid})
-                RETURN [x IN split(c.name_embedding, ",") | toFloat(x)] as name_embedding
-            """
-        else:
-            query: LiteralString = """
-            MATCH (c:Community {uuid: $uuid})
-            RETURN c.name_embedding AS name_embedding
-            """
+        query: LiteralString = """
+        MATCH (c:Community {uuid: $uuid})
+        RETURN c.name_embedding AS name_embedding
+        """
 
         records, _, _ = await driver.execute_query(
             query,
@@ -828,9 +799,7 @@ class CommunityNode(Node):
             RETURN
             """
             + (
-                COMMUNITY_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else COMMUNITY_NODE_RETURN
+                COMMUNITY_NODE_RETURN
             ),
             uuid=uuid,
             routing_='r',
@@ -860,9 +829,7 @@ class CommunityNode(Node):
             RETURN
             """
             + (
-                COMMUNITY_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else COMMUNITY_NODE_RETURN
+                COMMUNITY_NODE_RETURN
             ),
             uuids=uuids,
             routing_='r',
@@ -901,9 +868,7 @@ class CommunityNode(Node):
             RETURN
             """
             + (
-                COMMUNITY_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else COMMUNITY_NODE_RETURN
+                COMMUNITY_NODE_RETURN
             )
             + """
             ORDER BY c.uuid DESC
@@ -988,9 +953,7 @@ class SagaNode(Node):
             RETURN
             """
             + (
-                SAGA_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else SAGA_NODE_RETURN
+                SAGA_NODE_RETURN
             ),
             uuid=uuid,
             routing_='r',
@@ -1020,9 +983,7 @@ class SagaNode(Node):
             RETURN
             """
             + (
-                SAGA_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else SAGA_NODE_RETURN
+                SAGA_NODE_RETURN
             ),
             uuids=uuids,
             routing_='r',
@@ -1061,9 +1022,7 @@ class SagaNode(Node):
             RETURN
             """
             + (
-                SAGA_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else SAGA_NODE_RETURN
+                SAGA_NODE_RETURN
             )
             + """
             ORDER BY s.uuid DESC

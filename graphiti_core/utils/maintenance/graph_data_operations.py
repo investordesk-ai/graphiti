@@ -22,7 +22,6 @@ from typing_extensions import LiteralString
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.models.nodes.node_db_queries import (
     EPISODIC_NODE_RETURN,
-    EPISODIC_NODE_RETURN_NEPTUNE,
 )
 from graphiti_core.nodes import EpisodeType, EpisodicNode, get_episodic_node_from_record
 
@@ -109,9 +108,7 @@ async def retrieve_episodes(
             RETURN
             """
             + (
-                EPISODIC_NODE_RETURN_NEPTUNE
-                if driver.provider == GraphProvider.NEPTUNE
-                else EPISODIC_NODE_RETURN
+                EPISODIC_NODE_RETURN
             )
             + """
             ORDER BY e.valid_at DESC
@@ -147,9 +144,7 @@ async def retrieve_episodes(
         RETURN
         """
         + (
-            EPISODIC_NODE_RETURN_NEPTUNE
-            if driver.provider == GraphProvider.NEPTUNE
-            else EPISODIC_NODE_RETURN
+            EPISODIC_NODE_RETURN
         )
         + """
         ORDER BY e.valid_at DESC

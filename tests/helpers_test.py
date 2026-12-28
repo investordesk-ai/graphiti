@@ -59,15 +59,6 @@ if os.getenv('ENABLE_KUZU') is not None and os.getenv('DISABLE_KUZU') is None:
     except ImportError:
         raise
 
-# Disable Neptune for now
-os.environ['DISABLE_NEPTUNE'] = 'True'
-if os.getenv('DISABLE_NEPTUNE') is None:
-    try:
-        from graphiti_core.driver.neptune_driver import NeptuneDriver
-
-        drivers.append(GraphProvider.NEPTUNE)
-    except ImportError:
-        raise
 
 NEO4J_URI = os.getenv('NEO4J_URI', 'bolt://localhost:7687')
 NEO4J_USER = os.getenv('NEO4J_USER', 'neo4j')
@@ -78,9 +69,6 @@ FALKORDB_PORT = os.getenv('FALKORDB_PORT', '6379')
 FALKORDB_USER = os.getenv('FALKORDB_USER', None)
 FALKORDB_PASSWORD = os.getenv('FALKORDB_PASSWORD', None)
 
-NEPTUNE_HOST = os.getenv('NEPTUNE_HOST', 'localhost')
-NEPTUNE_PORT = os.getenv('NEPTUNE_PORT', 8182)
-AOSS_HOST = os.getenv('AOSS_HOST', None)
 
 KUZU_DB = os.getenv('KUZU_DB', ':memory:')
 
@@ -107,14 +95,7 @@ def get_driver(provider: GraphProvider) -> GraphDriver:
             db=KUZU_DB,
         )
         return driver
-    elif provider == GraphProvider.NEPTUNE:
-        return NeptuneDriver(
-            host=NEPTUNE_HOST,
-            port=int(NEPTUNE_PORT),
-            aoss_host=AOSS_HOST,
-        )
-    else:
-        raise ValueError(f'Driver {provider} not available')
+    raise ValueError(f'Driver {provider} not available')
 
 
 @pytest.fixture(params=drivers)

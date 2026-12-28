@@ -102,112 +102,112 @@ Action items:
 The meeting concluded at 3:30 PM with agreement to reconvene next week.
 """
 
-# Dense content: AWS cost data (high entity density)
+# Dense content: Infrastructure cost data (high entity density)
 # This is structured data with many entities per token.
 # It WILL trigger chunking - processed in multiple LLM calls.
 DENSE_EPISODE_CONTENT = {
-    'report_type': 'AWS Cost Breakdown',
+    'report_type': 'Infrastructure Cost Breakdown',
     'months': [
         {
             'period': '2025-01',
             'services': [
-                {'name': 'Amazon S3', 'cost': 2487.97},
-                {'name': 'Amazon RDS', 'cost': 1071.74},
-                {'name': 'Amazon ECS', 'cost': 853.74},
-                {'name': 'Amazon OpenSearch', 'cost': 389.74},
-                {'name': 'AWS Secrets Manager', 'cost': 265.77},
-                {'name': 'CloudWatch', 'cost': 232.34},
-                {'name': 'Amazon VPC', 'cost': 238.39},
-                {'name': 'EC2 Other', 'cost': 226.82},
-                {'name': 'Amazon EC2 Compute', 'cost': 78.27},
-                {'name': 'Amazon DocumentDB', 'cost': 65.40},
-                {'name': 'Amazon ECR', 'cost': 29.00},
-                {'name': 'Amazon ELB', 'cost': 37.53},
+                {'name': 'Object storage', 'cost': 2487.97},
+                {'name': 'Relational database', 'cost': 1071.74},
+                {'name': 'Containers', 'cost': 853.74},
+                {'name': 'Search', 'cost': 389.74},
+                {'name': 'Secrets', 'cost': 265.77},
+                {'name': 'Monitoring', 'cost': 232.34},
+                {'name': 'Networking', 'cost': 238.39},
+                {'name': 'Compute overhead', 'cost': 226.82},
+                {'name': 'Compute', 'cost': 78.27},
+                {'name': 'Documents', 'cost': 65.40},
+                {'name': 'Registry', 'cost': 29.00},
+                {'name': 'Load balancing', 'cost': 37.53},
             ],
         },
         {
             'period': '2025-02',
             'services': [
-                {'name': 'Amazon S3', 'cost': 2721.04},
-                {'name': 'Amazon RDS', 'cost': 1035.77},
-                {'name': 'Amazon ECS', 'cost': 779.49},
-                {'name': 'Amazon OpenSearch', 'cost': 357.90},
-                {'name': 'AWS Secrets Manager', 'cost': 268.57},
-                {'name': 'CloudWatch', 'cost': 224.57},
-                {'name': 'Amazon VPC', 'cost': 215.15},
-                {'name': 'EC2 Other', 'cost': 213.86},
-                {'name': 'Amazon EC2 Compute', 'cost': 70.70},
-                {'name': 'Amazon DocumentDB', 'cost': 59.07},
-                {'name': 'Amazon ECR', 'cost': 33.92},
-                {'name': 'Amazon ELB', 'cost': 33.89},
+                {'name': 'Object storage', 'cost': 2721.04},
+                {'name': 'Relational database', 'cost': 1035.77},
+                {'name': 'Containers', 'cost': 779.49},
+                {'name': 'Search', 'cost': 357.90},
+                {'name': 'Secrets', 'cost': 268.57},
+                {'name': 'Monitoring', 'cost': 224.57},
+                {'name': 'Networking', 'cost': 215.15},
+                {'name': 'Compute overhead', 'cost': 213.86},
+                {'name': 'Compute', 'cost': 70.70},
+                {'name': 'Documents', 'cost': 59.07},
+                {'name': 'Registry', 'cost': 33.92},
+                {'name': 'Load balancing', 'cost': 33.89},
             ],
         },
         {
             'period': '2025-03',
             'services': [
-                {'name': 'Amazon S3', 'cost': 2952.31},
-                {'name': 'Amazon RDS', 'cost': 1198.79},
-                {'name': 'Amazon ECS', 'cost': 869.78},
-                {'name': 'Amazon OpenSearch', 'cost': 389.75},
-                {'name': 'AWS Secrets Manager', 'cost': 271.33},
-                {'name': 'CloudWatch', 'cost': 233.00},
-                {'name': 'Amazon VPC', 'cost': 238.31},
-                {'name': 'EC2 Other', 'cost': 227.78},
-                {'name': 'Amazon EC2 Compute', 'cost': 78.21},
-                {'name': 'Amazon DocumentDB', 'cost': 65.40},
-                {'name': 'Amazon ECR', 'cost': 33.75},
-                {'name': 'Amazon ELB', 'cost': 37.54},
+                {'name': 'Object storage', 'cost': 2952.31},
+                {'name': 'Relational database', 'cost': 1198.79},
+                {'name': 'Containers', 'cost': 869.78},
+                {'name': 'Search', 'cost': 389.75},
+                {'name': 'Secrets', 'cost': 271.33},
+                {'name': 'Monitoring', 'cost': 233.00},
+                {'name': 'Networking', 'cost': 238.31},
+                {'name': 'Compute overhead', 'cost': 227.78},
+                {'name': 'Compute', 'cost': 78.21},
+                {'name': 'Documents', 'cost': 65.40},
+                {'name': 'Registry', 'cost': 33.75},
+                {'name': 'Load balancing', 'cost': 37.54},
             ],
         },
         {
             'period': '2025-04',
             'services': [
-                {'name': 'Amazon S3', 'cost': 3189.62},
-                {'name': 'Amazon RDS', 'cost': 1102.30},
-                {'name': 'Amazon ECS', 'cost': 848.19},
-                {'name': 'Amazon OpenSearch', 'cost': 379.14},
-                {'name': 'AWS Secrets Manager', 'cost': 270.89},
-                {'name': 'CloudWatch', 'cost': 230.64},
-                {'name': 'Amazon VPC', 'cost': 230.54},
-                {'name': 'EC2 Other', 'cost': 220.18},
-                {'name': 'Amazon EC2 Compute', 'cost': 75.70},
-                {'name': 'Amazon DocumentDB', 'cost': 63.29},
-                {'name': 'Amazon ECR', 'cost': 35.21},
-                {'name': 'Amazon ELB', 'cost': 36.30},
+                {'name': 'Object storage', 'cost': 3189.62},
+                {'name': 'Relational database', 'cost': 1102.30},
+                {'name': 'Containers', 'cost': 848.19},
+                {'name': 'Search', 'cost': 379.14},
+                {'name': 'Secrets', 'cost': 270.89},
+                {'name': 'Monitoring', 'cost': 230.64},
+                {'name': 'Networking', 'cost': 230.54},
+                {'name': 'Compute overhead', 'cost': 220.18},
+                {'name': 'Compute', 'cost': 75.70},
+                {'name': 'Documents', 'cost': 63.29},
+                {'name': 'Registry', 'cost': 35.21},
+                {'name': 'Load balancing', 'cost': 36.30},
             ],
         },
         {
             'period': '2025-05',
             'services': [
-                {'name': 'Amazon S3', 'cost': 3423.07},
-                {'name': 'Amazon RDS', 'cost': 1014.50},
-                {'name': 'Amazon ECS', 'cost': 874.75},
-                {'name': 'Amazon OpenSearch', 'cost': 389.71},
-                {'name': 'AWS Secrets Manager', 'cost': 274.91},
-                {'name': 'CloudWatch', 'cost': 233.28},
-                {'name': 'Amazon VPC', 'cost': 238.53},
-                {'name': 'EC2 Other', 'cost': 227.27},
-                {'name': 'Amazon EC2 Compute', 'cost': 78.27},
-                {'name': 'Amazon DocumentDB', 'cost': 65.40},
-                {'name': 'Amazon ECR', 'cost': 37.42},
-                {'name': 'Amazon ELB', 'cost': 37.52},
+                {'name': 'Object storage', 'cost': 3423.07},
+                {'name': 'Relational database', 'cost': 1014.50},
+                {'name': 'Containers', 'cost': 874.75},
+                {'name': 'Search', 'cost': 389.71},
+                {'name': 'Secrets', 'cost': 274.91},
+                {'name': 'Monitoring', 'cost': 233.28},
+                {'name': 'Networking', 'cost': 238.53},
+                {'name': 'Compute overhead', 'cost': 227.27},
+                {'name': 'Compute', 'cost': 78.27},
+                {'name': 'Documents', 'cost': 65.40},
+                {'name': 'Registry', 'cost': 37.42},
+                {'name': 'Load balancing', 'cost': 37.52},
             ],
         },
         {
             'period': '2025-06',
             'services': [
-                {'name': 'Amazon S3', 'cost': 3658.14},
-                {'name': 'Amazon RDS', 'cost': 963.60},
-                {'name': 'Amazon ECS', 'cost': 942.45},
-                {'name': 'Amazon OpenSearch', 'cost': 379.06},
-                {'name': 'AWS Secrets Manager', 'cost': 282.41},
-                {'name': 'CloudWatch', 'cost': 230.69},
-                {'name': 'Amazon VPC', 'cost': 230.64},
-                {'name': 'EC2 Other', 'cost': 220.11},
-                {'name': 'Amazon EC2 Compute', 'cost': 75.74},
-                {'name': 'Amazon DocumentDB', 'cost': 63.30},
-                {'name': 'Amazon ECR', 'cost': 39.49},
-                {'name': 'Amazon ELB', 'cost': 36.30},
+                {'name': 'Object storage', 'cost': 3658.14},
+                {'name': 'Relational database', 'cost': 963.60},
+                {'name': 'Containers', 'cost': 942.45},
+                {'name': 'Search', 'cost': 379.06},
+                {'name': 'Secrets', 'cost': 282.41},
+                {'name': 'Monitoring', 'cost': 230.69},
+                {'name': 'Networking', 'cost': 230.64},
+                {'name': 'Compute overhead', 'cost': 220.11},
+                {'name': 'Compute', 'cost': 75.74},
+                {'name': 'Documents', 'cost': 63.30},
+                {'name': 'Registry', 'cost': 39.49},
+                {'name': 'Load balancing', 'cost': 36.30},
             ],
         },
     ],
@@ -216,13 +216,12 @@ DENSE_EPISODE_CONTENT = {
 # Message content: A conversation (moderate entity density)
 # This demonstrates message-type episodes with speaker patterns.
 MESSAGE_EPISODE_CONTENT = """User: I need to set up a new development environment for the analytics project.
-Assistant: I can help with that. Which cloud provider are you using - AWS, GCP, or Azure?
-User: We're using AWS. The project requires PostgreSQL, Redis, and Elasticsearch.
-Assistant: Great choice. For PostgreSQL, I recommend Amazon RDS with the db.r5.large instance type. For Redis, you can use Amazon ElastiCache. For Elasticsearch, Amazon OpenSearch Service would be ideal.
-User: What about the compute layer? We need to run Python data pipelines.
-Assistant: For Python data pipelines, I suggest Amazon ECS with Fargate for serverless containers, or AWS Lambda for smaller, event-driven tasks. If you need more control, EC2 instances with Auto Scaling would work well.
-User: Let's go with ECS Fargate. Can you also recommend a CI/CD setup?
-Assistant: For CI/CD with ECS Fargate, I recommend AWS CodePipeline integrated with CodeBuild for building container images, and CodeDeploy for blue-green deployments. You can store your container images in Amazon ECR.
+Assistant: Which infrastructure are you using?
+User: We run our own cluster with PostgreSQL, Redis and Elasticsearch.
+Assistant: Do the analytics jobs run there too?
+User: Yes, the pipelines use Python and run as scheduled containers.
+Assistant: How do you publish new versions?
+User: We build signed images and deploy through GitOps.
 """
 
 
@@ -263,7 +262,7 @@ async def main():
         #################################################
 
         print('=' * 60)
-        print('EXAMPLE 2: Dense Content (AWS Cost Report)')
+        print('EXAMPLE 2: Dense Content (Infrastructure Cost Report)')
         print('=' * 60)
         dense_json = json.dumps(DENSE_EPISODE_CONTENT)
         print(f'Content length: {len(dense_json)} characters')
@@ -272,10 +271,10 @@ async def main():
         print()
 
         await graphiti.add_episode(
-            name='AWS Cost Report 2025 H1',
+            name='Infrastructure Cost Report 2025 H1',
             episode_body=dense_json,
             source=EpisodeType.json,
-            source_description='AWS cost breakdown by service',
+            source_description='Infrastructure cost breakdown by service',
             reference_time=datetime.now(timezone.utc),
         )
         print('Successfully added dense episode\n')
@@ -320,8 +319,8 @@ async def main():
             print(f'  - {r.fact}')
 
         # Search for entities from dense content
-        print("\nSearching for: 'AWS S3 costs'")
-        results = await graphiti.search('AWS S3 costs')
+        print("\nSearching for: 'Object storage costs'")
+        results = await graphiti.search('Object storage costs')
         print(f'Found {len(results)} results')
         for r in results[:3]:
             print(f'  - {r.fact}')

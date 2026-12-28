@@ -167,7 +167,7 @@ particularly suitable for applications requiring real-time interaction and preci
 Requirements:
 
 - Python 3.10 or higher
-- Neo4j 5.26 / FalkorDB 1.1.2 / Amazon Neptune Database Cluster or Neptune Analytics Graph + Amazon OpenSearch
+- Neo4j 5.26 / FalkorDB 1.1.2
   Serverless collection (serves as the full text search backend) / Kuzu 0.11.2 (**deprecated**, see below)
 - OpenAI API key (Graphiti defaults to OpenAI for LLM inference and embedding)
 
@@ -230,17 +230,6 @@ pip install graphiti-core[kuzu]
 uv add graphiti-core[kuzu]
 ```
 
-### Installing with Amazon Neptune Support
-
-If you plan to use Amazon Neptune as your graph database backend, install with the Amazon Neptune extra:
-
-```bash
-pip install graphiti-core[neptune]
-
-# or with uv
-uv add graphiti-core[neptune]
-```
-
 ### You can also install optional LLM providers as extras:
 
 ```bash
@@ -259,8 +248,6 @@ pip install graphiti-core[anthropic,groq,google-genai]
 # Install with FalkorDB and LLM providers
 pip install graphiti-core[falkordb,anthropic,google-genai]
 
-# Install with Amazon Neptune
-pip install graphiti-core[neptune]
 ```
 
 ## Default to Low Concurrency; LLM Provider 429 Rate Limit Errors
@@ -288,7 +275,7 @@ performance.
 For a complete working example, see the [Quickstart Example](examples/quickstart/README.md) in the examples directory.
 The quickstart demonstrates:
 
-1. Connecting to a Neo4j, Amazon Neptune, FalkorDB, or Kuzu database
+1. Connecting to a Neo4j, FalkorDB, or Kuzu database
 2. Initializing Graphiti indices and constraints
 3. Adding episodes to the graph (both text and structured JSON)
 4. Searching for relationships (edges) using hybrid search
@@ -412,24 +399,6 @@ from graphiti_core.driver.kuzu_driver import KuzuDriver
 
 # Create a Kuzu driver
 driver = KuzuDriver(db="/tmp/graphiti.kuzu")
-
-# Pass the driver to Graphiti
-graphiti = Graphiti(graph_driver=driver)
-```
-
-#### Amazon Neptune
-
-```python
-from graphiti_core import Graphiti
-from graphiti_core.driver.neptune_driver import NeptuneDriver
-
-# Create a Neptune driver
-driver = NeptuneDriver(
-    host='<NEPTUNE_ENDPOINT>',
-    aoss_host='<AMAZON_OPENSEARCH_SERVERLESS_HOST>',
-    port=8182,      # Optional, defaults to 8182
-    aoss_port=443,  # Optional, defaults to 443
-)
 
 # Pass the driver to Graphiti
 graphiti = Graphiti(graph_driver=driver)
@@ -640,7 +609,7 @@ When you initialize a Graphiti instance, we collect:
 - **Graphiti version**: The version you're using
 - **Configuration choices**:
   - LLM provider type (OpenAI, Azure, Anthropic, etc.)
-  - Database backend (Neo4j, FalkorDB, Kuzu, Amazon Neptune Database or Neptune Analytics)
+  - Database backend (Neo4j, FalkorDB, Kuzu)
   - Embedder provider (OpenAI, Azure, Voyage, etc.)
 
 ### What We Don't Collect
