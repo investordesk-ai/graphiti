@@ -3,6 +3,7 @@ import logging
 import pytest
 from pydantic import BaseModel, Field
 
+from graphiti_core.helpers import ENTITY_EDGE_FIELDS, ENTITY_NODE_FIELDS, graph_attributes, graph_properties
 from graphiti_core.utils.maintenance.attribute_utils import (
     DEFAULT_ATTRIBUTE_MAX_LENGTH,
     LIST_TOTAL_LENGTH_MULTIPLIER,
@@ -254,3 +255,30 @@ def test_apply_replace_legitimate_update_replaces_prior_and_clears_omitted():
     # phones was omitted by the LLM → cleared per replace semantics.
     assert merged == {'industry': 'SaaS'}
     assert dropped == set()
+
+# structured identity proposals must be ignored before serialisation, even when not JSON-compatible
+@pytest.mark.parametrize('reserved', [ENTITY_NODE_FIELDS, ENTITY_EDGE_FIELDS])
+def test_reserved_property_metadata(reserved):
+    proposed = {key: {'value': float('nan')} for key in reserved}
+    proposed.update(custom={'items': [None, 3]}, flat=[1, 2], text='{"leave":"alone"}')
+    stored = graph_properties(proposed, reserved)
+    assert stored['graphiti_json_fields_v1'] == ['custom']
+    assert reserved.isdisjoint(stored)
+    assert reserved.issubset(proposed)
+    stored['graphiti_json_fields_v1'].extend(sorted(reserved))
+    decoded = graph_attributes(stored, reserved)
+    assert decoded == {key: proposed[key] for key in ('custom', 'flat', 'text')}
+    assert isinstance(stored['custom'], str)
+
+# stray built-in markers must never suppress failures for damaged custom data
+@pytest.mark.parametrize('value,error', [('bad', ValueError), ('42', ValueError), (None, TypeError)])
+def test_invalid_custom_json(value, error):
+    with pytest.raises(error):
+        graph_attributes({'graphiti_json_fields_v1': ['name', 'custom'], 'custom': value}, ENTITY_NODE_FIELDS)
+
+@pytest.mark.parametrize('fields', [None, 'name', ['name', 1]])
+def test_invalid_property_markers(fields):
+    with pytest.raises(ValueError, match='Invalid structured'):
+        graph_attributes({'graphiti_json_fields_v1': fields}, ENTITY_EDGE_FIELDS)
+    with pytest.raises(ValueError, match='Reserved'):
+        graph_properties({'graphiti_json_fields_v1': fields}, ENTITY_NODE_FIELDS)

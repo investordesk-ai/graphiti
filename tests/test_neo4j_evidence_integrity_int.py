@@ -219,3 +219,48 @@ async def test_delete_during_promotion(episode_scenario):
         assert rows[0]['total'] == 0
     finally:
         await graph.close()
+
+# check raw markers and both readers, including rows written before collision filtering
+@pytest.mark.asyncio
+@pytest.mark.parametrize('route', ['prepared', 'direct', 'operations', 'bulk', 'legacy'])
+async def test_structured_identity_collision(financial_graph, route):
+    graph, _, prepared, _, _, receipt, edge = financial_graph
+    driver = graph.driver
+    node = prepared.nodes[0]
+    custom = {'nested': [{'amount': 0}, {'text': 'Ø'}]}
+    try:
+        node.attributes.update(name=custom, summary=custom, created_at=custom, fact=custom)
+        edge.attributes.update(fact=custom, episodes=custom, reference_time=custom, summary=custom)
+        await graph.commit_prepared_episode(prepared, previous_episode_uuid=None, **receipt)
+        if route == 'direct':
+            await node.save(driver)
+            await edge.save(driver)
+        elif route == 'operations':
+            await driver.entity_node_ops.save(driver, node)
+            await driver.entity_edge_ops.save(driver, edge)
+        elif route == 'bulk':
+            await driver.entity_node_ops.save_bulk(driver, [node])
+            await driver.entity_edge_ops.save_bulk(driver, [edge])
+        elif route == 'legacy':
+            await driver.execute_query("""
+                MATCH (n:Entity {uuid:$node}), ()-[e:RELATES_TO {uuid:$edge}]->()
+                SET n.graphiti_json_fields_v1=['name','created_at','summary','fact'],
+                    e.graphiti_json_fields_v1=['fact','episodes','reference_time','summary']
+            """, node=node.uuid, edge=edge.uuid)
+        if route != 'legacy':
+            rows, _, _ = await driver.execute_query("""
+                MATCH (n:Entity {uuid:$node}), ()-[e:RELATES_TO {uuid:$edge}]->()
+                RETURN n.graphiti_json_fields_v1 AS node, e.graphiti_json_fields_v1 AS edge
+            """, node=node.uuid, edge=edge.uuid)
+            assert rows[0]['node'] == ['fact']
+            assert rows[0]['edge'] == ['summary']
+        for stored in (await EntityNode.get_by_uuid(driver, node.uuid),
+                       await driver.entity_node_ops.get_by_uuid(driver, node.uuid)):
+            assert stored.name == node.name and stored.summary == node.summary
+            assert stored.created_at == node.created_at and stored.attributes['fact'] == custom
+        for stored in (await EntityEdge.get_by_uuid(driver, edge.uuid),
+                       await driver.entity_edge_ops.get_by_uuid(driver, edge.uuid)):
+            assert stored.fact == edge.fact and stored.episodes == edge.episodes
+            assert stored.reference_time == edge.reference_time and stored.attributes['summary'] == custom
+    finally:
+        await graph.close()

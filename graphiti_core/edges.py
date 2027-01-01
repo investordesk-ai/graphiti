@@ -29,7 +29,7 @@ from graphiti_core.embedding_routing import current_graph_embedding_route, gener
 from graphiti_core.driver.driver import GraphDriver, GraphProvider
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.errors import EdgeNotFoundError, GroupsEdgesNotFoundError
-from graphiti_core.helpers import graph_attributes, graph_properties, parse_db_date
+from graphiti_core.helpers import ENTITY_EDGE_FIELDS, graph_attributes, graph_properties, parse_db_date
 from graphiti_core.models.edges.edge_db_queries import (
     COMMUNITY_EDGE_RETURN,
     EPISODIC_EDGE_RETURN,
@@ -396,7 +396,9 @@ class EntityEdge(Edge):
                 **edge_data,
             )
         else:
-            attributes = graph_properties(self.attributes) if driver.provider == GraphProvider.NEO4J else self.attributes
+            attributes = self.attributes
+            if driver.provider == GraphProvider.NEO4J:
+                attributes = graph_properties(attributes, ENTITY_EDGE_FIELDS)
             for k, v in attributes.items():
                 if k not in edge_data:
                     edge_data[k] = v
@@ -1005,7 +1007,7 @@ def get_entity_edge_from_record(record: Any, provider: GraphProvider) -> EntityE
     if provider == GraphProvider.KUZU:
         attributes = json.loads(record['attributes']) if record['attributes'] else {}
     else:
-        attributes = graph_attributes(record['attributes'])
+        attributes = graph_attributes(record['attributes'], ENTITY_EDGE_FIELDS)
         attributes.pop('uuid', None)
         attributes.pop('source_node_uuid', None)
         attributes.pop('target_node_uuid', None)

@@ -23,7 +23,7 @@ from graphiti_core.driver.operations.entity_edge_ops import EntityEdgeOperations
 from graphiti_core.driver.query_executor import QueryExecutor, Transaction
 from graphiti_core.driver.record_parsers import entity_edge_from_record
 from graphiti_core.edges import EntityEdge
-from graphiti_core.helpers import graph_properties
+from graphiti_core.helpers import ENTITY_EDGE_FIELDS, graph_properties
 from graphiti_core.errors import EdgeNotFoundError
 from graphiti_core.models.edges.edge_db_queries import (
     get_entity_edge_return_query,
@@ -56,7 +56,7 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
             'invalid_at': edge.invalid_at,
             'reference_time': edge.reference_time,
         }
-        edge_data = graph_properties(edge.attributes) | edge_data
+        edge_data = graph_properties(edge.attributes, ENTITY_EDGE_FIELDS) | edge_data
 
         query = get_entity_edge_save_query(GraphProvider.NEO4J)
         if tx is not None:
@@ -90,7 +90,7 @@ class Neo4jEntityEdgeOperations(EntityEdgeOperations):
                 'invalid_at': edge.invalid_at,
                 'reference_time': edge.reference_time,
             }
-            edge_data = graph_properties(edge.attributes) | edge_data
+            edge_data = graph_properties(edge.attributes, ENTITY_EDGE_FIELDS) | edge_data
             prepared.append(edge_data)
 
         query = get_entity_edge_save_bulk_query(GraphProvider.NEO4J)

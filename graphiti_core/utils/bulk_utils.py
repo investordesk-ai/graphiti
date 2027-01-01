@@ -31,7 +31,9 @@ from graphiti_core.driver.driver import (
 from graphiti_core.edges import Edge, EntityEdge, EpisodicEdge, create_entity_edge_embeddings
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.graphiti_types import GraphitiClients
-from graphiti_core.helpers import graph_properties, normalize_l2, semaphore_gather
+from graphiti_core.helpers import (
+    ENTITY_NODE_FIELDS, ENTITY_EDGE_FIELDS, graph_properties, normalize_l2, semaphore_gather,
+)
 from graphiti_core.models.edges.edge_db_queries import (
     get_entity_edge_save_bulk_query,
     get_episodic_edge_save_bulk_query,
@@ -197,7 +199,7 @@ async def add_nodes_and_edges_bulk_tx(
         else:
             attributes = node.attributes
             if driver.provider == GraphProvider.NEO4J:
-                attributes = graph_properties(attributes)
+                attributes = graph_properties(attributes, ENTITY_NODE_FIELDS)
             for k, v in attributes.items():
                 if k not in entity_data:
                     entity_data[k] = v
@@ -234,7 +236,7 @@ async def add_nodes_and_edges_bulk_tx(
             # datetime values set above.
             attributes = edge.attributes
             if driver.provider == GraphProvider.NEO4J:
-                attributes = graph_properties(attributes)
+                attributes = graph_properties(attributes, ENTITY_EDGE_FIELDS)
             for k, v in attributes.items():
                 if k not in edge_data:
                     edge_data[k] = v

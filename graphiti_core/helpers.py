@@ -56,13 +56,22 @@ CHUNK_MIN_TOKENS = int(os.getenv('CHUNK_MIN_TOKENS', 1000))
 CHUNK_DENSITY_THRESHOLD = float(os.getenv('CHUNK_DENSITY_THRESHOLD', 0.15))
 
 
+# separate identity and lifecycle fields from custom JSON, including both edge write formats
+ENTITY_NODE_FIELDS = frozenset({
+    'uuid', 'name', 'group_id', 'name_embedding', 'summary', 'created_at', 'labels',
+})
+ENTITY_EDGE_FIELDS = frozenset({
+    'uuid', 'source_node_uuid', 'target_node_uuid', 'source_uuid', 'target_uuid', 'fact', 'fact_embedding',
+    'name', 'group_id', 'episodes', 'created_at', 'expired_at', 'valid_at', 'invalid_at', 'reference_time',
+})
+
 # preserve native Neo4j values and explicitly identify only properties requiring JSON storage
-def graph_properties(attributes: dict[str, Any]) -> dict[str, Any]:
+def graph_properties(attributes: dict[str, Any], reserved: frozenset[str] = frozenset()) -> dict[str, Any]:
     if 'graphiti_json_fields_v1' in attributes:
         raise ValueError('Reserved graph property metadata')
-    properties = dict(attributes)
+    properties = {key: value for key, value in attributes.items() if key not in reserved}
     encoded = []
-    for key, value in attributes.items():
+    for key, value in properties.items():
         if isinstance(value, list):
             if not value or (type(value[0]) in (str, bool, int, float)
                              and all(type(item) is type(value[0]) for item in value)):
@@ -76,12 +85,15 @@ def graph_properties(attributes: dict[str, Any]) -> dict[str, Any]:
     return properties
 
 # never infer JSON from a user's unmarked string or mutate the database record
-def graph_attributes(properties: dict[str, Any]) -> dict[str, Any]:
+def graph_attributes(properties: dict[str, Any], reserved: frozenset[str] = frozenset()) -> dict[str, Any]:
     attributes = dict(properties)
     fields = attributes.pop('graphiti_json_fields_v1', [])
     if not isinstance(fields, list) or not all(isinstance(field, str) for field in fields):
         raise ValueError('Invalid structured graph property metadata')
     for field in fields:
+        # older records may mark a typed property that replaced the proposed JSON value
+        if field in reserved:
+            continue
         value = json.loads(attributes[field])
         if not isinstance(value, (list, dict)):
             raise ValueError('Expected a structured graph property')
