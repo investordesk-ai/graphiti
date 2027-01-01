@@ -110,3 +110,60 @@ async def test_summary_race(graph, operation):
         resume.set()
         await asyncio.gather(task, return_exceptions=True)
         await graph.driver.close()
+
+# a caller holding an older snapshot must not overwrite published coverage or undo withdrawal
+@pytest.mark.asyncio
+@pytest.mark.parametrize('route', ['direct', 'operations', 'bulk', 'concurrent', 'withdraw'])
+async def test_save_preserves_summary_coverage(graph, route):
+    key = await seed(graph, 1)
+    driver = graph.driver
+    try:
+        stale = await SagaNode.get_by_uuid(driver, key)
+        page = await driver.saga_node_ops.summary_page(driver, stale)
+        current = await graph.summarize_saga(key)
+        stale.name = 'revised'
+        if route == 'direct':
+            await current.save(driver)
+        elif route == 'operations':
+            await driver.saga_node_ops.save(driver, stale)
+        elif route == 'bulk':
+            await driver.saga_node_ops.save_bulk(driver, [stale])
+        elif route == 'concurrent':
+            await asyncio.gather(stale.save(driver), current.save(driver))
+        else:
+            await driver.execute_query("""
+                MATCH (s:Saga {uuid:$key}) SET s.summary='', s.summary_epoch=null,
+                    s.summary_revision=s.summary_revision+1, s.last_summarized_at=null,
+                    s.last_summarized_episode_valid_at=null
+            """, key=key)
+            await current.save(driver)
+        assert not await driver.saga_node_ops.publish_summary(driver, stale, page, 'stale')
+        stored = await SagaNode.get_by_uuid(driver, key)
+        if route == 'withdraw':
+            assert stored.summary == '' and stored.last_summarized_at is None
+            assert len(await driver.saga_node_ops.summary_page(driver, stored)) == 1
+        else:
+            if route in ('operations', 'bulk'):
+                assert stored.name == 'revised'
+            assert stored.summary == 'current'
+            assert stored.last_summarized_at == current.last_summarized_at
+            assert stored.last_summarized_episode_valid_at == current.last_summarized_episode_valid_at
+            await graph.summarize_saga(key)
+            assert graph.llm_client.generate_response.await_count == 1
+    finally:
+        await graph.close()
+
+# retain ordinary create and update semantics before the database has published a summary
+@pytest.mark.asyncio
+async def test_save_unpublished_summary(graph):
+    driver = graph.driver
+    key = uuid4().hex
+    try:
+        saga = SagaNode(uuid=key, group_id=key, name='draft', summary='initial')
+        await saga.save(driver)
+        assert (await SagaNode.get_by_uuid(driver, key)).summary == 'initial'
+        saga.summary = 'amended'
+        await driver.saga_node_ops.save(driver, saga)
+        assert (await SagaNode.get_by_uuid(driver, key)).summary == 'amended'
+    finally:
+        await graph.close()

@@ -287,7 +287,21 @@ def get_saga_node_save_query(provider: GraphProvider) -> str:
                     n.last_summarized_episode_valid_at = $last_summarized_episode_valid_at
                 RETURN n.uuid AS uuid
             """
-        case _:  # Neo4j, FalkorDB
+        case GraphProvider.NEO4J:
+            # after publication or withdrawal only the fenced summary operations own the summary and cursors
+            return """
+                MERGE (n:Saga {uuid: $uuid})
+                SET n.name = $name, n.group_id = $group_id, n.created_at = $created_at,
+                    n.first_episode_uuid = $first_episode_uuid, n.last_episode_uuid = $last_episode_uuid
+                WITH n
+                FOREACH (_ IN CASE WHEN n.summary_revision IS NULL AND n.summary_epoch IS NULL
+                                   THEN [1] ELSE [] END |
+                    SET n.summary = $summary, n.last_summarized_at = $last_summarized_at,
+                        n.last_summarized_episode_valid_at = $last_summarized_episode_valid_at
+                )
+                RETURN n.uuid AS uuid
+            """
+        case _:  # FalkorDB
             return """
                 MERGE (n:Saga {uuid: $uuid})
                 SET n = {uuid: $uuid, name: $name, group_id: $group_id, created_at: $created_at, summary: $summary, first_episode_uuid: $first_episode_uuid, last_episode_uuid: $last_episode_uuid, last_summarized_at: $last_summarized_at, last_summarized_episode_valid_at: $last_summarized_episode_valid_at}
