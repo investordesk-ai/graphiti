@@ -51,7 +51,27 @@ INTEGRATION_TESTS = ['tests/test_graphiti_mock.py', 'tests/test_add_triplet.py',
 
 # retain command output and propagate failures instead of allowing a partial green CI result
 def command(arguments, *, log = None, timeout = 120):
-    result = subprocess.run(['docker', *arguments], capture_output = True, text = True, timeout = timeout)
+    try:
+        result = subprocess.run(['docker', *arguments], capture_output = True, text = True, timeout = timeout)
+    except subprocess.TimeoutExpired as error:
+        if log is None:
+            raise
+
+        # TimeoutExpired can contain incomplete UTF-8 bytes even in text mode
+        parts = []
+        for stream in (error.stdout, error.stderr):
+            if isinstance(stream, bytes):
+                stream = stream.decode('utf-8', errors='replace')
+            if stream:
+                parts.append(stream)
+        parts.append(f'Execution exceeded {timeout} seconds')
+        log.write_text('\n'.join(parts) + '\n')
+
+        # killing the local Docker client does not guarantee that its worker has stopped
+        if '--name' in arguments:
+            worker = arguments[arguments.index('--name') + 1]
+            subprocess.run(['docker', 'rm', '-f', worker], capture_output=True, timeout=30)
+        raise TimeoutError(f'Recovery exceeded {timeout} seconds. Partial output in {log}') from error
     output = result.stdout + result.stderr
     if log is not None:
         log.write_text(output)
@@ -60,7 +80,7 @@ def command(arguments, *, log = None, timeout = 120):
     return output
 
 # require the full selected suite without skips, missing collection or an incomplete integration run
-def suite(arguments, log):
+def suite(arguments, log, *, live = False):
     # collection is authoritative for this exact checkout and selection, including newly added tests
     collection_log = log.with_name(f'{log.stem}-collection.log')
     collection = command([*arguments, '--collect-only'], log = collection_log)
@@ -69,7 +89,10 @@ def suite(arguments, log):
         or re.search(r"\b\d+ (?:skipped|deselected)\b", collection)): # if
         raise RuntimeError(f"Expected a non-empty complete collection without skips; log: {collection_log}")
     expected = int(counts[0])
-    output = command(arguments, log = log)
+    # keep collection and units bounded separately from the full live database run
+    if live:
+        arguments = [*arguments, '-vv', '--durations=15']
+    output = command(arguments, log = log, timeout = 600 if live else 120)
     counts = re.findall(r"\b(\d+) passed\b", output)
     if (not counts or int(counts[-1]) != expected
         or re.search(r"\b\d+ (?:skipped|deselected)\b", output)): # if
@@ -93,7 +116,7 @@ def main():
         '-e', 'DISABLE_FALKORDB=1', '--workdir', '/candidate',
     ] # common
     pytest = [
-        '--entrypoint', '/app/venv/bin/python', image, '-B', '-m', 'pytest', '-c', '/dev/null',
+        '--entrypoint', '/app/venv/bin/python', image, '-B', '-u', '-m', 'pytest', '-c', '/dev/null',
         '-p', 'no:cacheprovider', '-p', 'pytest_asyncio.plugin',
         '-o', 'asyncio_mode=auto', '-o', 'asyncio_default_fixture_loop_scope=function', '-o', 'markers=integration: database checks',
     ] # pytest
@@ -101,7 +124,7 @@ def main():
     server = f'{network}-neo4j'
     created = False
     try:
-        unit_count = suite([*common, '--network', 'none', *pytest, *UNIT_TESTS, '-q'], logs/'unit.log')
+        unit_count = suite([*common, '--name', f'{network}-unit', '--network', 'none', *pytest, *UNIT_TESTS, '-q'], logs/'unit.log')
         command(['network', 'create', '--internal', network])
         created = True
         command([
@@ -121,9 +144,9 @@ def main():
         else:
             raise RuntimeError('Disposable Neo4j did not become ready')
         graph_count = suite([
-            *common, '--network', network, '-e', 'NEO4J_URI=bolt://graphdb:7687', '-e', 'NEO4J_RECOVERY_TEST_URI=bolt://graphdb:7687',
+            *common, '--name', f'{network}-live', '--network', network, '-e', 'NEO4J_URI=bolt://graphdb:7687', '-e', 'NEO4J_RECOVERY_TEST_URI=bolt://graphdb:7687',
             *pytest, *INTEGRATION_TESTS, '-q',
-        ], logs/'neo4j.log') # suite
+        ], logs/'neo4j.log', live = True) # suite
         print(f'PASSED: {unit_count + graph_count} Neo4j recovery and embedding generation tests; logs: {logs}', flush = True)
     finally:
         if created:

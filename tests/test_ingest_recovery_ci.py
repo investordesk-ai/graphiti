@@ -70,3 +70,47 @@ def test_graphiti_methods_are_not_shadowed():
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             assert node.name not in methods, f'Duplicate Graphiti method {node.name} at line {node.lineno}'
             methods[node.name] = node.lineno
+
+# collection and units retain their short limits, only live execution gets the larger budget
+def test_recovery_deadlines(runner, monkeypatch):
+    limits = []
+
+    def docker(arguments, **options):
+        if 'pytest' in arguments:
+            limits.append(options['timeout'])
+            output = '1 test collected' if '--collect-only' in arguments else '1 passed'
+        else:
+            output = ''
+        return SimpleNamespace(returncode=0, stdout=output, stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', docker)
+    runner.main()
+    assert limits == [120, 120, 120, 600]
+
+# timed-out containers must be removed even if their last output resembles a successful run
+@pytest.mark.parametrize('partial', [b'last_node\xe2', 'last_node', None])
+def test_timed_out_worker(runner, monkeypatch, tmp_path, partial):
+    removed = []
+    workers = []
+
+    def docker(arguments, **options):
+        output = ''
+        if 'pytest' in arguments:
+            output = '1 test collected' if '--collect-only' in arguments else '1 passed'
+            if 'tests/test_neo4j_ingest_recovery_int.py' in arguments and '--collect-only' not in arguments:
+                workers.append(arguments)
+                raise subprocess.TimeoutExpired(arguments, options['timeout'], output=partial, stderr=b'1 passed')
+        if arguments[1:3] == ['rm', '-f']:
+            removed.append(arguments[3])
+        return SimpleNamespace(returncode=0, stdout=output, stderr='')
+
+    monkeypatch.setattr(subprocess, 'run', docker)
+    with pytest.raises(TimeoutError, match='neo4j.log'):
+        runner.main()
+    log = (tmp_path/'neo4j.log').read_text()
+    assert '1 passed' in log and '600' in log
+    assert partial is None or 'last_node' in log
+    worker, = workers
+    assert '-vv' in worker and '-u' in worker
+    assert worker[worker.index('--name') + 1] in removed
+    assert len(set(removed)) == 2
