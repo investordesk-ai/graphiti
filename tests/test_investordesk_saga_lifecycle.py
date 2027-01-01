@@ -188,7 +188,7 @@ async def test_remove_episode_preserves_shared_fact_provenance():
     )
 
     graphiti = Graphiti.__new__(Graphiti)
-    graphiti.driver = object()
+    graphiti.driver = SimpleNamespace(provider=None)
 
     with (
         patch.object(
@@ -264,7 +264,7 @@ async def test_remove_episode_deletes_fact_without_remaining_provenance():
     )
 
     graphiti = Graphiti.__new__(Graphiti)
-    graphiti.driver = object()
+    graphiti.driver = SimpleNamespace(provider=None)
 
     with (
         patch.object(

@@ -43,6 +43,51 @@ def _saga_node_from_record(record: Any) -> SagaNode:
 
 
 class Neo4jSagaNodeOperations(SagaNodeOperations):
+    # track coverage on membership edges so a late arrival before a tied cursor stays visible
+    async def summary_page(self, executor: QueryExecutor, saga: SagaNode):
+        rows, _, _ = await executor.execute_query("""
+            MATCH (s:Saga {uuid:$key, group_id:$scope})-[:HAS_EPISODE]->(e:Episodic {group_id:$scope})
+            WHERE NOT EXISTS {
+                MATCH (s)-[r:HAS_EPISODE]->(e) WHERE r.summary_epoch = s.summary_epoch
+            }
+            WITH DISTINCT s,e ORDER BY e.created_at, e.uuid LIMIT 200
+            RETURN s.summary_epoch AS epoch, coalesce(s.summary_revision,0) AS revision,
+                   coalesce(s.summary,'') AS summary,
+                   e.uuid AS uuid, toString(e.created_at) AS created,
+                   toString(e.valid_at) AS valid, e.content AS content
+            ORDER BY e.created_at, uuid
+        """, key=saga.uuid, scope=saga.group_id)
+        return rows
+
+    # revalidate the complete page under the writer's group fence after model work finishes
+    async def publish_summary(self, executor: QueryExecutor, saga: SagaNode, page, summary: str) -> bool:
+        first = page[0]
+        entries = [dict(uuid=row['uuid'], content=row['content'], created=row['created'], valid=row['valid'])
+                   for row in page]
+        rows, _, _ = await executor.execute_query("""
+            MERGE (f:GraphIngestFence {scope:$scope})
+            SET f.lock_token=randomUUID() REMOVE f.lock_token
+            WITH f MATCH (s:Saga {uuid:$key, group_id:$scope})
+            WHERE coalesce(s.summary_revision,0)=$revision AND coalesce(s.summary,'')=$prior
+              AND coalesce(s.summary_epoch,'')=$epoch
+            UNWIND $entries AS entry
+            MATCH (s)-[r:HAS_EPISODE]->(e:Episodic {group_id:$scope,uuid:entry.uuid})
+            WHERE e.content=entry.content AND toString(e.created_at)=entry.created
+              AND (toString(e.valid_at)=entry.valid OR (e.valid_at IS NULL AND entry.valid IS NULL))
+            WITH s, collect(r) AS links, count(DISTINCT e) AS matched, max(e.valid_at) AS latest
+            WHERE matched=size($entries)
+            SET s.summary_epoch=coalesce(s.summary_epoch,randomUUID()), s.summary_revision=$revision+1,
+                s.summary=$summary, s.last_summarized_at=datetime(),
+                s.last_summarized_episode_valid_at=CASE
+                    WHEN $epoch='' OR s.last_summarized_episode_valid_at IS NULL
+                      OR latest>s.last_summarized_episode_valid_at THEN latest
+                    ELSE s.last_summarized_episode_valid_at END
+            FOREACH (link IN links | SET link.summary_epoch=s.summary_epoch)
+            RETURN s.uuid
+        """, scope=saga.group_id, key=saga.uuid, entries=entries, revision=first['revision'],
+            epoch=first['epoch'] or '', prior=first['summary'], summary=summary)
+        return bool(rows)
+
     async def save(
         self,
         executor: QueryExecutor,

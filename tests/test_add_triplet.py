@@ -280,8 +280,9 @@ async def test_add_triplet_updates_labels(
 
         # Verify labels were updated
         retrieved_source = await EntityNode.get_by_uuid(graph_driver, existing_source.uuid)
-        # Labels should be set to user-provided labels (not merged)
-        assert set(retrieved_source.labels) == {'Person', 'Employee', 'Manager'}
+        # Neo4j also returns the mandatory base label alongside the exact user labels
+        assert retrieved_source.labels.count('Entity') == 1
+        assert set(retrieved_source.labels) - {'Entity'} == {'Person', 'Employee', 'Manager'}
 
 
 @pytest.mark.asyncio

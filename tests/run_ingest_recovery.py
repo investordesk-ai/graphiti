@@ -9,8 +9,25 @@ import uuid
 
 from pathlib import Path
 
-NEO4J_IMAGE = 'neo4j@sha256:362542416de6c09a971484d1893878016cc3b5cdec166e54b1c824a220ecd6b9'
+NEO4J_IMAGE = 'neo4j@sha256:c7d25c0eeebfe125718d58b72ed5d663c85d0479047733845eb2237c67ce8069'
 UNIT_TESTS = [
+    'tests/utils/search/test_search_security.py::test_shared_search_rejects_invalid_group_ids',
+    'tests/utils/search/test_search_security.py::test_build_neo4j_fulltext_query_rejects_invalid_group_ids',
+    'tests/utils/search/test_search_security.py::test_fulltext_query_rejects_invalid_group_ids',
+    'tests/utils/search/test_search_security.py::test_edge_search_filter_constructor_rejects_unsafe_labels_bypassing_pydantic',
+    'tests/utils/search/test_search_security.py::test_node_search_filter_constructor_rejects_unsafe_labels_bypassing_pydantic',
+    'tests/utils/search/test_search_security.py::test_node_search_filter_constructor_keeps_valid_label_expression',
+    'tests/utils/search/test_search_security.py::test_search_filters_reject_unsafe_node_labels',
+    'tests/test_node_label_security.py', 'tests/test_edge_db_queries.py', 'tests/test_handle_multiple_group_ids.py',
+    'tests/llm_client/test_cache.py', 'tests/utils/test_content_chunking.py', 'tests/utils/test_concatenate_episodes.py',
+    'tests/llm_client/test_client.py', 'tests/llm_client/test_openai_generic_client.py',
+    'tests/llm_client/test_token_tracker.py', 'tests/utils/maintenance/test_entity_extraction.py',
+    'tests/utils/maintenance/test_remove_communities.py', 'tests/test_tracer.py',
+    'tests/test_text_utils.py', 'tests/embedder/test_openai.py',
+    'tests/test_legacy_intervals.py', 'tests/test_identifier_integrity.py', 'tests/test_search_integrity.py',
+    'tests/utils/search/search_utils_test.py', 'tests/utils/search/test_search_tracing.py',
+    'tests/utils/maintenance/test_attribute_utils.py', 'tests/test_saga_subgraph.py',
+    'tests/test_investordesk_saga_lifecycle.py',
     'tests/test_ingest_recovery_counts.py',
     'tests/utils/search/test_edge_bfs_query_shape.py',
     'tests/test_embedding_generation.py', 'tests/test_embedding_routing.py', 'tests/test_embedding_group_inventory.py',
@@ -23,7 +40,11 @@ UNIT_TESTS = [
     'tests/utils/maintenance/test_graph_preparation.py', 'tests/utils/maintenance/test_bounded_edge_resolution.py',
     'tests/utils/maintenance/test_financial_observation_resolution.py', 'tests/test_ingest_recovery_ci.py',
 ] # UNIT_TESTS
-INTEGRATION_TESTS = ['tests/test_neo4j_ingest_recovery_int.py', 'tests/test_neo4j_episode_replay_int.py',
+INTEGRATION_TESTS = ['tests/test_graphiti_mock.py', 'tests/test_add_triplet.py', 'tests/test_add_episode_uuid.py',
+                     'tests/test_neo4j_evidence_integrity_int.py', 'tests/test_incremental_generation_scaling.py',
+                     'tests/test_neo4j_saga_integrity_int.py', 'tests/test_neo4j_search_integrity_int.py',
+                     'tests/test_neo4j_withdrawal_int.py', 'tests/test_neo4j_platform_int.py',
+                     'tests/test_neo4j_ingest_recovery_int.py', 'tests/test_neo4j_episode_replay_int.py',
                      'tests/test_neo4j_embedding_generation_int.py', 'tests/test_neo4j_generation_routing_int.py',
                      'tests/test_neo4j_atomic_promotion_int.py',
                      'tests/test_neo4j_ordered_frontier_int.py', 'tests/test_neo4j_financial_publication_int.py']
@@ -74,7 +95,7 @@ def main():
     pytest = [
         '--entrypoint', '/app/venv/bin/python', image, '-B', '-m', 'pytest', '-c', '/dev/null',
         '-p', 'no:cacheprovider', '-p', 'pytest_asyncio.plugin',
-        '-o', 'asyncio_default_fixture_loop_scope=function', '-o', 'markers=integration: database checks',
+        '-o', 'asyncio_mode=auto', '-o', 'asyncio_default_fixture_loop_scope=function', '-o', 'markers=integration: database checks',
     ] # pytest
     network = f'graphiti-recovery-{uuid.uuid4().hex[:12]}'
     server = f'{network}-neo4j'
@@ -86,6 +107,7 @@ def main():
         command([
             'run', '--rm', '--pull=missing', '-d', '--name', server, '--network', network,
             '--network-alias', 'graphdb', '--tmpfs', '/data', '--tmpfs', '/logs', '-e', 'NEO4J_AUTH=none',
+            '-e', 'NEO4J_dbms_usage__report_enabled=false',
             '-e', 'NEO4J_server_memory_heap_initial__size=256m', '-e', 'NEO4J_server_memory_heap_max__size=512m',
             '-e', 'NEO4J_server_memory_pagecache_size=256m', NEO4J_IMAGE,
         ]) # command
@@ -99,7 +121,7 @@ def main():
         else:
             raise RuntimeError('Disposable Neo4j did not become ready')
         graph_count = suite([
-            *common, '--network', network, '-e', 'NEO4J_RECOVERY_TEST_URI=bolt://graphdb:7687',
+            *common, '--network', network, '-e', 'NEO4J_URI=bolt://graphdb:7687', '-e', 'NEO4J_RECOVERY_TEST_URI=bolt://graphdb:7687',
             *pytest, *INTEGRATION_TESTS, '-q',
         ], logs/'neo4j.log') # suite
         print(f'PASSED: {unit_count + graph_count} Neo4j recovery and embedding generation tests; logs: {logs}', flush = True)

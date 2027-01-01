@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -56,9 +57,10 @@ def _normalize_string_exact(name: str) -> str:
 
 def _normalize_name_for_fuzzy(name: str) -> str:
     """Produce a fuzzier form that keeps alphanumerics and apostrophes for n-gram shingles."""
-    normalized = re.sub(r"[^a-z0-9' ]", ' ', _normalize_string_exact(name))
-    normalized = normalized.strip()
-    return re.sub(r'[\s]+', ' ', normalized)
+    normalized = unicodedata.normalize('NFC', _normalize_string_exact(name))
+    tokens = ''.join(ch if ch.isalnum() or ch == "'" or unicodedata.combining(ch) else ' '
+                     for ch in normalized)
+    return ' '.join(tokens.split())
 
 
 def _name_entropy(normalized_name: str) -> float:
@@ -184,6 +186,18 @@ def _promote_resolved_node(
     resolved_node: EntityNode,
 ) -> EntityNode:
     """Upgrade a generic canonical node when a duplicate carries a specific type."""
+    # retain identifier boundaries, leading zeroes and decimal punctuation across both decision paths
+    if extracted_node.group_id != resolved_node.group_id:
+        return extracted_node
+    if any(ch.isdecimal() for ch in extracted_node.name + resolved_node.name):
+        identifiers = []
+        for name in (extracted_node.name, resolved_node.name):
+            tokens = re.findall(r'\d+(?:[.,]\d+)*', name)
+            identifiers.append([token.translate(str.maketrans('０１２３４５６７８９', '0123456789'))
+                                for token in tokens])
+        if identifiers[0] != identifiers[1]:
+            return extracted_node
+
     resolved_specific_labels = [label for label in resolved_node.labels if label != 'Entity']
     if resolved_specific_labels:
         return resolved_node

@@ -2,7 +2,7 @@ name: Neo4j ingestion recovery
 
 'on':
   push:
-    branches: [investordesk-0.29.3]
+    branches: [main, investordesk-0.29.3]
   workflow_dispatch:
 
 permissions:

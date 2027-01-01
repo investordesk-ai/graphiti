@@ -159,7 +159,7 @@ async def test_add_episode_accepts_pre_extracted_nodes_without_ner_llm(
         name=entity_name,
         group_id=group_id,
         labels=['Entity', 'Company'],
-        summary=entity_name,
+        summary=f'{entity_name} reported revenue growth.',
         attributes={'extraction_score': 0.91},
     )
 
@@ -235,6 +235,10 @@ async def test_batch_edge_timestamp_extraction_uses_one_llm_call():
         group_id=group_id,
         created_at=reference_time,
     )
+
+    # responses identify the actual requested assertions independently of ordering
+    for item, edge in zip(llm_client.generate_response.return_value['timestamps'], [first_edge, second_edge]):
+        item['edge_id'] = edge.uuid
 
     await _extract_edge_timestamps_batch(
         llm_client,

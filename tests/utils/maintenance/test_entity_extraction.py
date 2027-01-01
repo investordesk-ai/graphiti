@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -405,7 +406,7 @@ class TestExtractEntitySummariesBatch:
         llm_generate = AsyncMock()
         llm_generate.return_value = {
             'summaries': [
-                {'name': 'Alice', 'summary': 'Alice is a software engineer at Acme Corp.'}
+                {'entity_id': 0, 'name': 'Alice', 'summary': 'Alice is a software engineer at Acme Corp.'}
             ]
         }
         llm_client.generate_response = llm_generate
@@ -460,8 +461,8 @@ class TestExtractEntitySummariesBatch:
         llm_generate = AsyncMock()
         llm_generate.return_value = {
             'summaries': [
-                {'name': 'Alice', 'summary': 'Alice summary.'},
-                {'name': 'Bob', 'summary': 'Bob summary.'},
+                {'entity_id': 0, 'name': 'Alice', 'summary': 'Alice summary.'},
+                {'entity_id': 1, 'name': 'Bob', 'summary': 'Bob summary.'},
             ]
         }
         llm_client.generate_response = llm_generate
@@ -493,8 +494,8 @@ class TestExtractEntitySummariesBatch:
         llm_generate = AsyncMock()
         llm_generate.return_value = {
             'summaries': [
-                {'name': 'UnknownEntity', 'summary': 'Should be ignored.'},
-                {'name': 'Alice', 'summary': 'Alice summary.'},
+                {'entity_id': 99, 'name': 'UnknownEntity', 'summary': 'Should be ignored.'},
+                {'entity_id': 0, 'name': 'Alice', 'summary': 'Alice summary.'},
             ]
         }
         llm_client.generate_response = llm_generate
@@ -552,7 +553,9 @@ class TestExtractEntitySummariesBatch:
             # Extract entity names from the context
             context = args[0][1].content if args else ''
             call_args_list.append(context)
-            return {'summaries': []}
+            entities = json.loads(context.split('<ENTITIES>', 1)[1].split('</ENTITIES>', 1)[0])
+            summaries = [{'entity_id': row['entity_id'], 'summary': row['name']} for row in entities]
+            return {'summaries': summaries}
 
         llm_client.generate_response = mock_generate
 
@@ -580,7 +583,7 @@ class TestExtractEntitySummariesBatch:
         # LLM returns name with different casing
         llm_generate.return_value = {
             'summaries': [
-                {'name': 'ALICE', 'summary': 'Alice summary from LLM.'},
+                {'entity_id': 0, 'name': 'ALICE', 'summary': 'Alice summary from LLM.'},
             ]
         }
         llm_client.generate_response = llm_generate

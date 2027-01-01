@@ -69,9 +69,7 @@ def mock_openai_client() -> Generator[Any, Any, None]:
 def openai_embedder(mock_openai_client: Any) -> OpenAIEmbedder:
     """Create an OpenAIEmbedder with a mocked client."""
     config = OpenAIEmbedderConfig(api_key='test_api_key')
-    client = OpenAIEmbedder(config=config)
-    client.client = mock_openai_client
-    return client
+    return OpenAIEmbedder(config=config, client=mock_openai_client)
 
 
 @pytest.mark.asyncio

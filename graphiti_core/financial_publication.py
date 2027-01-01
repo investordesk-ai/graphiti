@@ -278,6 +278,11 @@ async def commit_financial_publication(driver, embedder, prepared, *, saga, oper
                 raise ValueError('The original episode already has a different financial publication')
             return episode.uuid
 
+        changed = await tx.run(
+            'MATCH (f:GraphIngestFence {scope:$group}) SET f.revision=coalesce(f.revision,0)+1',
+            **identity,
+        ) # changed
+        await changed.consume()
         reread = await tx.run(
             '''UNWIND $ids AS id MATCH (n:Entity {uuid: id})
                RETURN id AS uuid, n.group_id AS scope, n.name AS name, labels(n) AS labels''', ids=sorted(nodes),

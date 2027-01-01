@@ -22,6 +22,7 @@ from graphiti_core.driver.driver import GraphProvider
 from graphiti_core.driver.operations.entity_node_ops import EntityNodeOperations
 from graphiti_core.driver.query_executor import QueryExecutor, Transaction
 from graphiti_core.driver.record_parsers import entity_node_from_record
+from graphiti_core.helpers import graph_properties
 from graphiti_core.errors import NodeNotFoundError
 from graphiti_core.models.nodes.node_db_queries import (
     get_entity_node_return_query,
@@ -48,7 +49,7 @@ class Neo4jEntityNodeOperations(EntityNodeOperations):
             'summary': node.summary,
             'created_at': node.created_at,
         }
-        entity_data.update(node.attributes or {})
+        entity_data = graph_properties(node.attributes) | entity_data
         labels = ':'.join(list(set(node.labels + ['Entity'])))
 
         query = get_entity_node_save_query(GraphProvider.NEO4J, labels)
@@ -78,7 +79,7 @@ class Neo4jEntityNodeOperations(EntityNodeOperations):
                 'name_embedding': node.name_embedding,
                 'labels': list(set(node.labels + ['Entity'])),
             }
-            entity_data.update(node.attributes or {})
+            entity_data = graph_properties(node.attributes) | entity_data
             prepared.append(entity_data)
 
         query = get_entity_node_save_bulk_query(GraphProvider.NEO4J, prepared)

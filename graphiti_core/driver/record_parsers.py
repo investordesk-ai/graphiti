@@ -17,13 +17,13 @@ limitations under the License.
 from typing import Any
 
 from graphiti_core.edges import EntityEdge
-from graphiti_core.helpers import parse_db_date
+from graphiti_core.helpers import graph_attributes, parse_db_date
 from graphiti_core.nodes import CommunityNode, EntityNode, EpisodeType, EpisodicNode
 
 
 def entity_node_from_record(record: Any) -> EntityNode:
     """Parse an entity node from a database record."""
-    attributes = record['attributes']
+    attributes = graph_attributes(record['attributes'])
     attributes.pop('uuid', None)
     attributes.pop('name', None)
     attributes.pop('group_id', None)
@@ -52,7 +52,7 @@ def entity_node_from_record(record: Any) -> EntityNode:
 
 def entity_edge_from_record(record: Any) -> EntityEdge:
     """Parse an entity edge from a database record."""
-    attributes = record['attributes']
+    attributes = graph_attributes(record['attributes'])
     attributes.pop('uuid', None)
     attributes.pop('source_node_uuid', None)
     attributes.pop('target_node_uuid', None)

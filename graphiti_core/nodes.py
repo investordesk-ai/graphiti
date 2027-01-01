@@ -33,7 +33,7 @@ from graphiti_core.driver.driver import (
 )
 from graphiti_core.embedder import EmbedderClient
 from graphiti_core.errors import NodeNotFoundError
-from graphiti_core.helpers import parse_db_date, validate_node_labels
+from graphiti_core.helpers import graph_attributes, graph_properties, parse_db_date, validate_node_labels
 from graphiti_core.models.nodes.node_db_queries import (
     COMMUNITY_NODE_RETURN,
     EPISODIC_NODE_RETURN,
@@ -600,7 +600,8 @@ class EntityNode(Node):
                 **entity_data,
             )
         else:
-            for k, v in (self.attributes or {}).items():
+            attributes = graph_properties(self.attributes) if driver.provider == GraphProvider.NEO4J else self.attributes
+            for k, v in attributes.items():
                 if k not in entity_data:
                     entity_data[k] = v
             labels = ':'.join(self.labels + ['Entity'])
@@ -1066,7 +1067,7 @@ def get_entity_node_from_record(record: Any, provider: GraphProvider) -> EntityN
     if provider == GraphProvider.KUZU:
         attributes = json.loads(record['attributes']) if record['attributes'] else {}
     else:
-        attributes = record['attributes']
+        attributes = graph_attributes(record['attributes'])
         attributes.pop('uuid', None)
         attributes.pop('name', None)
         attributes.pop('group_id', None)

@@ -56,6 +56,7 @@ from graphiti_core.nodes import (
     get_episodic_node_from_record,
 )
 from graphiti_core.search.search_filters import (
+    neo4j_node_path_filters,
     SearchFilters,
     edge_search_filter_query_constructor,
     node_search_filter_query_constructor,
@@ -99,11 +100,9 @@ def fulltext_query(query: str, group_ids: list[str] | None, driver: GraphDriver)
         if group_ids is not None
         else []
     )
-    group_ids_filter = ''
-    for f in group_ids_filter_list:
-        group_ids_filter += f if not group_ids_filter else f' OR {f}'
-
-    group_ids_filter += ' AND ' if group_ids_filter else ''
+    group_ids_filter = ' OR '.join(group_ids_filter_list)
+    if group_ids_filter:
+        group_ids_filter = f'({group_ids_filter}) AND '
 
     lucene_query = lucene_sanitize(query)
     # If the lucene query is too long return no query
@@ -361,6 +360,11 @@ async def edge_bfs_search(
     if bfs_origin_node_uuids is None or len(bfs_origin_node_uuids) == 0:
         return []
 
+    if driver.provider == GraphProvider.NEO4J:
+        return await Neo4jSearchOperations().edge_bfs_search(
+            driver, bfs_origin_node_uuids, bfs_max_depth, search_filter, group_ids, limit,
+        ) # edge_bfs_search
+
     filter_queries, filter_params = edge_search_filter_query_constructor(
         search_filter, driver.provider
     )
@@ -413,73 +417,24 @@ async def edge_bfs_search(
             )
             records.extend(sub_records)
     else:
-        if driver.provider == GraphProvider.NEO4J:
-            if bfs_max_depth < 1:
-                raise ValueError('Neo4j edge traversal requires a positive depth')
-
-            # RELATES_TO ends at an Entity. The nearest path containing it is the shortest
-            # prefix to its source followed by that edge. Visit each source at its first depth.
-            query = """
-                MATCH (origin)
-                WHERE origin.uuid IN $bfs_origin_node_uuids
-                WITH collect(origin) AS frontier, [] AS visited, [] AS hits
+        query = (
+            f"""
+            UNWIND $bfs_origin_node_uuids AS origin_uuid
+            MATCH path = (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{bfs_max_depth}]->(:Entity)
+            UNWIND relationships(path) AS rel
+            WITH rel AS e, startNode(rel) AS n, endNode(rel) AS m
+            WHERE type(e) = 'RELATES_TO'
+            WITH e, n, m
             """
-            for depth in range(bfs_max_depth):
-                query += (
-                    """
-                    CALL (frontier, hits) {
-                        UNWIND CASE WHEN size(hits) < $limit THEN frontier ELSE [] END AS n
-                        MATCH (n)-[e:RELATES_TO]->(m:Entity)
-                    """
-                    + filter_query
-                    + """
-                        WITH e, n, m ORDER BY e.uuid ASC LIMIT $limit
-                        RETURN collect({edge: e, source: n, target: m}) AS eligible
-                    }
-                    WITH frontier, visited + frontier AS visited,
-                         hits + eligible[..($limit - size(hits))] AS hits
-                    """
-                ) # query
-                if depth + 1 < bfs_max_depth:
-                    query += """
-                        CALL (frontier, visited, hits) {
-                            UNWIND CASE WHEN size(hits) < $limit THEN frontier ELSE [] END AS node
-                            MATCH (node)-[:RELATES_TO|MENTIONS]->(next)
-                            WHERE NOT next IN visited
-                            RETURN collect(DISTINCT next) AS next_frontier
-                        }
-                        WITH next_frontier AS frontier, visited, hits
-                    """
-
-            query += (
-                """
-                UNWIND range(0, size(hits) - 1) AS position
-                WITH hits[position] AS hit, position
-                WITH hit.edge AS e, hit.source AS n, hit.target AS m, position
-                RETURN
-                """
-                + get_entity_edge_return_query(driver.provider)
-                + " ORDER BY position ASC"
-            ) # query
-        else:
-            query = (
-                f"""
-                UNWIND $bfs_origin_node_uuids AS origin_uuid
-                MATCH path = (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{bfs_max_depth}]->(:Entity)
-                UNWIND relationships(path) AS rel
-                WITH rel AS e, startNode(rel) AS n, endNode(rel) AS m
-                WHERE type(e) = 'RELATES_TO'
-                WITH e, n, m
-                """
-                + filter_query
-                + """
-                RETURN DISTINCT
-                """
-                + get_entity_edge_return_query(driver.provider)
-                + """
-                LIMIT $limit
-                """
-            )
+            + filter_query
+            + """
+            RETURN DISTINCT
+            """
+            + get_entity_edge_return_query(driver.provider)
+            + """
+            LIMIT $limit
+            """
+        )
 
         records, _, _ = await driver.execute_query(
             query,
@@ -649,6 +604,11 @@ async def node_bfs_search(
         filter_queries.append('origin.group_id IN $group_ids')
         filter_params['group_ids'] = group_ids
 
+    if driver.provider == GraphProvider.NEO4J:
+        clauses, parameters = neo4j_node_path_filters(search_filter)
+        filter_queries.extend(clauses)
+        filter_params.update(parameters)
+
     filter_query = ''
     if filter_queries:
         filter_query = ' AND ' + (' AND '.join(filter_queries))
@@ -656,7 +616,7 @@ async def node_bfs_search(
     match_queries = [
         f"""
         UNWIND $bfs_origin_node_uuids AS origin_uuid
-        MATCH (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{bfs_max_depth}]->(n:Entity)
+        MATCH path = (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{bfs_max_depth}]->(n:Entity)
         WHERE n.group_id = origin.group_id
         """
     ]
@@ -689,6 +649,8 @@ async def node_bfs_search(
         sub_records, _, _ = await driver.execute_query(
             match_query
             + filter_query
+            + (' WITH n, min(length(path)) AS depth ORDER BY depth, n.uuid '
+               if driver.provider == GraphProvider.NEO4J else '')
             + """
             RETURN
             """

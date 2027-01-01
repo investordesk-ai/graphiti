@@ -1327,6 +1327,15 @@ async def _extract_edge_timestamps_batch(
         ) from error # raise
 
 
+# compare identities across both index spaces before accepting or recovering model decisions
+def _conflicting_edge_uuids(decision: EdgeDuplicate, related: list[EntityEdge],
+                            existing: list[EntityEdge]) -> set[str]:
+    duplicates = {related[i].uuid for i in decision.duplicate_facts if 0 <= i < len(related)}
+    contradicted = {related[i].uuid for i in decision.contradicted_existing_facts if 0 <= i < len(related)}
+    contradicted.update(existing[i].uuid for i in decision.contradicted_invalidation_candidates
+                        if 0 <= i < len(existing))
+    return duplicates.intersection(contradicted)
+
 # validate model-returned edge-resolution indexes against the runtime candidate collections
 def _validate_edge_resolution_response(
     response_object: EdgeDuplicate,
@@ -1380,7 +1389,7 @@ def _validate_edge_resolution_response(
         values = getattr(response_object, field)
         if len(values) != len(set(values)):
             validation_errors.append(f'{field} contains repeated candidate indexes')
-    overlap = set(response_object.duplicate_facts).intersection(response_object.contradicted_existing_facts)
+    overlap = _conflicting_edge_uuids(response_object, related_edges, existing_edges)
     if overlap:
         validation_errors.append(f'Candidates are both duplicate and contradicted: {sorted(overlap)}')
 
@@ -1467,6 +1476,12 @@ def _compatible_evidence_intervals(extracted: EntityEdge, candidate: EntityEdge)
     left = extracted.attributes.get('evidence_temporal_version')
     right = candidate.attributes.get('evidence_temporal_version')
     if left != 1 and right != 1:
+        # legacy intervals can be open, but two known disjoint periods cannot share a fact
+        for earlier, later in ((candidate, extracted), (extracted, candidate)):
+            end = ensure_utc(earlier.invalid_at)
+            start = ensure_utc(later.valid_at)
+            if end is not None and start is not None and end <= start:
+                return False
         return True
     return (left == right
             and ensure_utc(extracted.valid_at) == ensure_utc(candidate.valid_at)
@@ -1879,9 +1894,14 @@ async def resolve_extracted_edge(
                         if type(index) is int and 0 <= index < count and index not in filtered[field]:
                             filtered[field].append(index)
             # contradictory instructions for the same existing fact authorise neither a merge nor invalidation
-            overlap = set(filtered['duplicate_facts']).intersection(filtered['contradicted_existing_facts'])
-            for field in ('duplicate_facts', 'contradicted_existing_facts'):
-                filtered[field] = [index for index in filtered[field] if index not in overlap]
+            recovered = EdgeDuplicate.model_validate(filtered)
+            overlap = _conflicting_edge_uuids(recovered, related_edges, existing_edges)
+            for field, candidates in (
+                ('duplicate_facts', related_edges),
+                ('contradicted_existing_facts', related_edges),
+                ('contradicted_invalidation_candidates', existing_edges),
+            ):
+                filtered[field] = [i for i in filtered[field] if candidates[i].uuid not in overlap]
             response_object = EdgeDuplicate.model_validate(filtered)
             logger.warning(
                 f'[RESOLVE_EXTRACTED_EDGE] Filtered invalid decisions for edge {extracted_edge.uuid}; '

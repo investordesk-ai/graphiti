@@ -95,6 +95,14 @@ async def retrieve_episodes(
         except NotImplementedError:
             pass
 
+    if driver.provider == GraphProvider.NEO4J:
+        from graphiti_core.driver.neo4j.operations.episode_node_ops import Neo4jEpisodeNodeOperations
+
+        episodes = await Neo4jEpisodeNodeOperations().retrieve_episodes(
+            driver, reference_time, last_n, group_ids, source.name if source else None, saga,
+        ) # retrieve_episodes
+        return list(reversed(episodes))
+
     # If saga is provided, retrieve episodes from that saga only
     if saga is not None:
         group_id = group_ids[0] if group_ids else None

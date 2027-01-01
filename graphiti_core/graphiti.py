@@ -26,7 +26,7 @@ from time import time
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from typing_extensions import LiteralString
 
 from graphiti_core.cross_encoder.client import CrossEncoderClient
@@ -54,6 +54,7 @@ from contextlib import asynccontextmanager
 from copy import copy
 from graphiti_core.helpers import (
     get_default_group_id,
+    graph_properties,
     semaphore_gather,
     validate_excluded_entity_types,
     validate_group_id,
@@ -226,6 +227,7 @@ def _coalesce_entity_edge_updates(
 
 
 class AddEpisodeResults(BaseModel):
+    _prepared_revisions: dict[str, int] = PrivateAttr(default_factory=dict)
     episode: EpisodicNode
     episodic_edges: list[EpisodicEdge]
     nodes: list[EntityNode]
@@ -1237,26 +1239,9 @@ class Graphiti:
     async def summarize_saga(self, saga_id: str) -> SagaNode:
         """Incrementally summarize a saga using only new episodes since the last summary.
 
-        Two watermarks are maintained on the saga node, with deliberately
-        different semantics:
-
-        - ``last_summarized_at`` is wall-clock and is the *filter* watermark:
-          the next run picks up any episode whose ``created_at`` (ingestion
-          time) is greater than this value. Wall-clock is the right semantics
-          here because episode ``created_at`` is monotonic with processing
-          time, so a backfilled episode added today with ``valid_at`` in the
-          past is still picked up next run.
-        - ``last_summarized_episode_valid_at`` is the *temporal* watermark:
-          the maximum ``valid_at`` (episode reference time) across the
-          episodes covered by the current summary. Consumers asking "how
-          recent is the content of this summary in event-time?" should use
-          this field, not ``last_summarized_at``.
-
-        If the saga has been summarized before, only episodes added after
-        ``last_summarized_at`` are fetched. The existing summary is provided
-        to the LLM as context so no information is lost.
-
-        On the first call (no prior summary), all episodes are included.
+        Neo4j records coverage on each membership. The completion timestamp and
+        the latest event date remain independent. Legacy summaries without coverage
+        are rebuilt from retained episodes in ingestion order.
 
         Parameters
         ----------
@@ -1274,6 +1259,31 @@ class Graphiti:
             If the saga with the given UUID does not exist.
         """
         saga = await SagaNode.get_by_uuid(self.driver, saga_id)
+
+        if self.driver.provider == GraphProvider.NEO4J:
+            operations = self.driver.saga_node_ops
+            while page := await operations.summary_page(self.driver, saga):
+                if any(not row['content'] or row['created'] is None for row in page):
+                    raise ValueError('Incomplete episode in the pending saga summary')
+                context = {
+                    'saga_name': saga.name,
+                    'existing_summary': page[0]['summary'] if page[0]['epoch'] else '',
+                    'episodes': [row['content'] for row in page],
+                }
+                response = await self.llm_client.generate_response(
+                    prompt_library.summarize_sagas.summarize_saga(context),
+                    response_model=SagaSummary,
+                    prompt_name='summarize_sagas.summarize_saga',
+                ) # response
+                value = response.get('summary') if isinstance(response, dict) else None
+                if not isinstance(value, str) or not value.strip():
+                    logger.info('[SUMMARIZE_SAGA] Rejected invalid output and retained pending episodes')
+                    break
+                summary = value.strip()[:MAX_SUMMARY_CHARS]
+                if not await operations.publish_summary(self.driver, saga, page, summary):
+                    logger.info('[SUMMARIZE_SAGA] Discarded stale summary after a concurrent change')
+                    break
+            return await SagaNode.get_by_uuid(self.driver, saga_id)
 
         # Fetch only episodes added since the last summary (or all if never summarized).
         max_episodes = 200
@@ -1930,6 +1940,18 @@ class Graphiti:
 
         with self.tracer.start_span('add_episode') as span:
             try:
+                # snapshot both scopes before any reads used in model or embedding preparation
+                revisions = {}
+                if prepare_only:
+                    rows, _, _ = await self.driver.execute_query("""
+                        OPTIONAL MATCH (old:Episodic {uuid:$episode})
+                        UNWIND CASE WHEN $move AND old IS NOT NULL THEN [$scope,old.group_id]
+                                    ELSE [$scope] END AS scope
+                        OPTIONAL MATCH (f:GraphIngestFence {scope:scope})
+                        RETURN scope, coalesce(f.revision,0) AS revision
+                        """, episode=uuid, scope=group_id, move=replace_existing)
+                    revisions = {row['scope']: row['revision'] for row in rows}
+
                 # Retrieve previous episodes for context
                 previous_episodes = (
                     await self.retrieve_episodes(
@@ -1951,7 +1973,9 @@ class Graphiti:
                     try:
 
                         episode = await EpisodicNode.get_by_uuid(self.driver, uuid)
-                        if using_pre_extracted and (episode.content != episode_body or episode.group_id != group_id
+                        if episode.group_id != group_id:
+                            raise ValueError('Existing episode UUID identifies a different saved source')
+                        if using_pre_extracted and (episode.content != episode_body
                                                    or episode.valid_at != reference_time or episode.source != source):
                             raise ValueError('Existing episode UUID identifies a different saved source')
 
@@ -2191,7 +2215,7 @@ class Graphiti:
 
                 logger.info(f'Completed add_episode in {(end - start) * 1000} ms')
 
-                return AddEpisodeResults(
+                result = AddEpisodeResults(
                     episode=episode,
                     episodic_edges=episodic_edges,
                     nodes=hydrated_nodes,
@@ -2199,6 +2223,8 @@ class Graphiti:
                     communities=communities,
                     community_edges=community_edges,
                 )
+                result._prepared_revisions = revisions
+                return result
 
             except Exception as e:
                 span.set_status('error', str(e))
@@ -2510,6 +2536,19 @@ class Graphiti:
                 raise ValueError('Existing episode does not have a unique receipt')
             previous = dict(zip(('group_id', 'operation', 'source_sha256', 'saga', 'previous'),
                                 records[0], strict=True)) if records else None
+            # exact retries acknowledge their existing receipt even after the scope has moved on
+            if previous is None or previous['group_id'] != episode.group_id:
+                if replace_existing and previous is None:
+                    raise ValueError('Cannot promote a withdrawn source')
+                if prepared._prepared_revisions:
+                    check = await tx.run("""
+                        MATCH (f:GraphIngestFence) WHERE f.scope IN $groups
+                        RETURN f.scope AS scope, coalesce(f.revision,0) AS revision
+                        """, groups=sorted(groups))
+                    current = {row['scope']: row['revision'] for row in await check.data()}
+                    if current != prepared._prepared_revisions:
+                        raise ValueError('Prepared graph data is stale and must be prepared again')
+
             if previous is not None and previous['group_id'] != episode.group_id:
                 old_group = previous['group_id']
                 if not replace_existing or old_group not in groups:
@@ -2534,6 +2573,11 @@ class Graphiti:
                 # a legacy persisted episode can have partial saga links and needs the legacy repair path
                 raise ValueError('An existing episode without a receipt requires legacy reconciliation')
 
+            changed = await tx.run("""
+                MATCH (f:GraphIngestFence {scope:$scope}) SET f.revision=coalesce(f.revision,0)+1
+                """, scope=episode.group_id)
+            await changed.consume()
+
             saga_result = await tx.run(
                 'MERGE (s:Saga {name: $saga, group_id: $group_id}) '
                 'ON CREATE SET s.uuid = $uuid, s.created_at = $created_at, s.summary = "" '
@@ -2547,8 +2591,52 @@ class Graphiti:
                     or (previous_episode_uuid is not None and saga_record['previous_group'] != episode.group_id)):
                 raise ValueError('The prepared episode does not extend the current saga tail')
 
+            # preparation runs outside the fence, so recheck shared support before replacing properties
+            edges = list(prepared.edges)
+            shared = [edge.uuid for edge in edges if any(key != episode.uuid for key in edge.episodes)]
+            if shared:
+                records = await tx.run("""
+                    UNWIND $ids AS id
+                    MATCH (a:Entity {group_id:$scope})-[e:RELATES_TO {uuid:id,group_id:$scope}]->
+                          (b:Entity {group_id:$scope})
+                    RETURN e.uuid AS uuid, e.episodes AS support, e.fact AS fact, e.name AS name,
+                           a.uuid AS source, b.uuid AS target,
+                           coalesce(e.evidence_closure_episode_uuids, []) AS closures,
+                           coalesce(e.evidence_closure_effective_millis, []) AS dates,
+                           coalesce(e.evidence_conflict_episode_uuids, []) AS conflicts
+                    """, ids=shared, scope=episode.group_id)
+                current = {row['uuid']: row for row in await records.data()}
+                for index, edge in enumerate(edges):
+                    prior = [key for key in edge.episodes if key != episode.uuid]
+                    if not prior:
+                        continue
+                    row = current.get(edge.uuid)
+                    if not row or not set(prior).issubset(row['support'] or []):
+                        raise ValueError('Prepared relationship depends on withdrawn evidence')
+                    if (row['source'], row['target'], row['name'], row['fact']) != (
+                        edge.source_node_uuid, edge.target_node_uuid, edge.name, edge.fact,
+                    ):
+                        raise ValueError('Prepared relationship changed during ingestion')
+                    support = list(dict.fromkeys([*row['support'], *edge.episodes]))
+                    # only the current episode can introduce new closure or conflict evidence
+                    saved = edge.model_copy(update={'attributes': {
+                        'evidence_closure_episode_uuids': row['closures'],
+                        'evidence_closure_effective_millis': row['dates'],
+                    }})
+                    added = set(edge.evidence_closures()) - set(saved.evidence_closures())
+                    conflicts = set(edge.attributes.get('evidence_conflict_episode_uuids', []))
+                    if (any(key != episode.uuid for key, _ in added)
+                            or conflicts.difference(row['conflicts'], [episode.uuid])):
+                        raise ValueError('Prepared closure or conflict depends on withdrawn evidence')
+                    merged = edge.model_copy(deep=True, update={'episodes': support})
+                    merged.merge_evidence_closures(saved)
+                    conflicts.update(row['conflicts'])
+                    if conflicts:
+                        merged.attributes['evidence_conflict_episode_uuids'] = sorted(conflicts)
+                    edges[index] = merged
+
             await add_nodes_and_edges_bulk_tx(
-                tx, [episode], prepared.episodic_edges, prepared.nodes, prepared.edges, self.embedder, self.driver,
+                tx, [episode], prepared.episodic_edges, prepared.nodes, edges, self.embedder, self.driver,
             ) # add_nodes_and_edges_bulk_tx
             if previous_episode_uuid is not None:
                 await self.driver.next_episode_edge_ops.save(self.driver, NextEpisodeEdge(
@@ -3062,6 +3150,8 @@ class Graphiti:
     async def add_triplet(
         self, source_node: EntityNode, edge: EntityEdge, target_node: EntityNode
     ) -> AddTripletResults:
+        if source_node.group_id != edge.group_id or target_node.group_id != edge.group_id:
+            raise ValueError('Triplet references a different graph group')
         if source_node.name_embedding is None:
             await source_node.generate_name_embedding(self.embedder)
         if target_node.name_embedding is None:
@@ -3071,7 +3161,11 @@ class Graphiti:
 
         try:
             resolved_source = await EntityNode.get_by_uuid(self.driver, source_node.uuid)
-        except NodeNotFoundError:
+            if resolved_source.group_id != edge.group_id:
+                raise ValueError('Triplet references a different graph group')
+        except NodeNotFoundError as error:
+            if 'uuid' in source_node.model_fields_set:
+                raise ValueError(f'Node with UUID {source_node.uuid} not found') from error
             resolved_source_nodes, _, _ = await resolve_extracted_nodes(
                 self.clients,
                 [source_node],
@@ -3080,7 +3174,11 @@ class Graphiti:
 
         try:
             resolved_target = await EntityNode.get_by_uuid(self.driver, target_node.uuid)
-        except NodeNotFoundError:
+            if resolved_target.group_id != edge.group_id:
+                raise ValueError('Triplet references a different graph group')
+        except NodeNotFoundError as error:
+            if 'uuid' in target_node.model_fields_set:
+                raise ValueError(f'Node with UUID {target_node.uuid} not found') from error
             resolved_target_nodes, _, _ = await resolve_extracted_nodes(
                 self.clients,
                 [target_node],
@@ -3182,6 +3280,11 @@ class Graphiti:
     # remove one source and its temporal effects while the caller owns the Neo4j scope fence
     async def _withdraw_neo4j_episode(self, tx, episode_uuid, group_id):
 
+        changed = await tx.run("""
+            MATCH (f:GraphIngestFence {scope:$scope}) SET f.revision=coalesce(f.revision,0)+1
+            """, scope=group_id)
+        await changed.consume()
+
         source = await tx.run("""
             MATCH (p:Episodic {uuid:$episode, group_id:$scope})
             OPTIONAL MATCH (p)-[:MENTIONS]->(n:Entity {group_id:$scope})
@@ -3244,12 +3347,21 @@ class Graphiti:
                 MATCH (s:Saga {uuid:$saga,group_id:$scope})
                 SET s.first_episode_uuid=CASE WHEN s.first_episode_uuid=$episode THEN $after ELSE s.first_episode_uuid END,
                     s.last_episode_uuid=CASE WHEN s.last_episode_uuid=$episode THEN $before ELSE s.last_episode_uuid END,
-                    s.summary='', s.last_summarized_at=null, s.last_summarized_episode_valid_at=null
+                    s.summary='', s.last_summarized_at=null, s.last_summarized_episode_valid_at=null,
+                    s.summary_epoch=null, s.summary_revision=coalesce(s.summary_revision,0)+1
                 """, saga=previous['saga'], scope=group_id, episode=episode_uuid,
                 before=previous['before'], after=previous['after'])
             await amended.consume()
-        deleted = await tx.run('MATCH (p:Episodic {uuid:$episode,group_id:$scope}) DETACH DELETE p',
-                               episode=episode_uuid, scope=group_id)
+        # prevent a delayed retry of this exact receipt from resurrecting the withdrawn episode
+        deleted = await tx.run("""
+            MATCH (p:Episodic {uuid:$episode,group_id:$scope})
+            FOREACH (operation IN CASE WHEN p.ingest_operation_key IS NULL THEN []
+                                      ELSE [p.ingest_operation_key] END |
+                MERGE (c:GraphCancelledIngest {scope:$scope, operation:operation})
+                ON CREATE SET c.episode=p.uuid, c.source_sha256=p.ingest_source_sha256
+            )
+            DETACH DELETE p
+            """, episode=episode_uuid, scope=group_id)
         await deleted.consume()
         if previous['before'] and previous['after']:
             await self.driver.next_episode_edge_ops.save(self.driver, NextEpisodeEdge(
@@ -3266,6 +3378,57 @@ class Graphiti:
             DETACH DELETE n
             """, nodes=nodes, scope=group_id)
         await unused.consume()
+
+        # project only surviving assertions, without replacing unrelated attributes or labels
+        if nodes:
+            retained = await tx.run("""
+                UNWIND $nodes AS id MATCH (n:Entity {uuid:id,group_id:$scope})
+                OPTIONAL MATCH (n)-[r:RELATES_TO {group_id:$scope}]-()
+                WHERE size(coalesce(r.episodes,[])) > 0
+                WITH n,r ORDER BY r.created_at DESC,r.uuid
+                RETURN n.uuid AS uuid,n.evidence_attribute_history AS journal,
+                       n.graphiti_json_fields_v1 AS encoded, head(collect(r.fact)) AS fact
+                """, nodes=nodes, scope=group_id)
+            updates = []
+            for row in await retained.data():
+                values = {}
+                if row['journal'] is None:
+                    # an unjournalled summary has no remaining proof of origin
+                    values['summary'] = row['fact'][:MAX_SUMMARY_CHARS] if row['fact'] else ''
+                else:
+                    journal = json.loads(row['journal'])
+                    current = journal['current']
+                    for key, assertions in journal['assertions'].items():
+                        remaining = [item for item in assertions if item['episode_uuid'] != episode_uuid]
+                        if len(remaining) == len(assertions):
+                            continue
+                        journal['assertions'][key] = remaining
+                        if current.get(key, {}).get('episode_uuid') != episode_uuid:
+                            continue
+                        if key in {'uuid', 'name', 'group_id', 'labels', 'created_at', 'name_embedding',
+                                   'summary', 'graphiti_json_fields_v1'} or key.startswith('evidence_'):
+                            raise ValueError('Invalid identity field in the evidence journal')
+                        field = 'summary' if key == '$summary' else key
+                        current.pop(key)
+                        values[field] = '' if field == 'summary' else None
+                        if remaining:
+                            selected = max(remaining, key=lambda item: item.get('observed_at') or '')
+                            current[key] = selected
+                            values[field] = selected['value']
+                    values['evidence_attribute_history'] = json.dumps(journal, sort_keys=True,
+                                                                      ensure_ascii=False, allow_nan=False)
+                encoded = set(row['encoded'] or []).difference(values)
+                properties = graph_properties(values)
+                encoded.update(properties.get('graphiti_json_fields_v1', []))
+                properties['graphiti_json_fields_v1'] = sorted(encoded) or None
+                updates.append({'uuid': row['uuid'], 'properties': properties})
+            if updates:
+                saved = await tx.run("""
+                    UNWIND $updates AS row MATCH (n:Entity {group_id:$scope, uuid:row.uuid})
+                    SET n += row.properties RETURN count(n) AS changed
+                    """, updates=updates, scope=group_id)
+                if (await saved.single(strict=True))['changed'] != len(updates):
+                    raise ValueError('The entity evidence projection changed during withdrawal')
 
     async def remove_episode(self, episode_uuid: str):
         # Find the episode to be deleted

@@ -113,6 +113,11 @@ class Versions(TypedDict):
     extract_timestamps_batch_repair: PromptFunction
 
 
+_START_RULE = (
+    "- An explicit start date no later than the fact's reference time takes precedence over present tense. "
+    "Use that date for valid_at."
+) # _START_RULE
+
 def edge(context: dict[str, Any]) -> list[Message]:
     edge_types_section = ''
     if context.get('edge_types'):
@@ -190,7 +195,9 @@ You may use information from the PREVIOUS MESSAGES only to disambiguate referenc
 # DATETIME RULES
 
 - Use ISO 8601 with "Z" suffix (UTC) (e.g., 2025-04-30T00:00:00Z).
-- If the fact is ongoing (present tense), set `valid_at` to the timestamp of the episode the fact originates from. If no per-episode timestamp is available, use REFERENCE_TIME.
+{_START_RULE}
+- If ongoing without a stated start, use the originating episode timestamp for valid_at.
+  Use REFERENCE_TIME if the episode has no timestamp.
 - If a change/termination is expressed, set `invalid_at` to the relevant timestamp.
 - If both `valid_at` and `invalid_at` are present, `invalid_at` MUST be later than or equal to `valid_at`.
 - If the ordering is uncertain, leave the uncertain temporal bound `null`.
@@ -277,7 +284,8 @@ def extract_timestamps(context: dict[str, Any]) -> list[Message]:
 
 Rules:
 - Resolve relative expressions ("last week", "2 years ago", "yesterday") using REFERENCE TIME.
-- If the fact is ongoing (present tense), set valid_at to REFERENCE TIME.
+{_START_RULE}
+- If ongoing without a stated start, set valid_at to REFERENCE TIME.
 - If a change or end is expressed, set invalid_at to the relevant time.
 - If both valid_at and invalid_at are present, invalid_at MUST be later than or equal to valid_at.
 - If the ordering is uncertain, leave the uncertain temporal bound null.
@@ -331,6 +339,7 @@ errors below, repair the timestamp response.
 </VALIDATION ERRORS>
 
 Rules:
+{_START_RULE}
 - Re-evaluate valid_at and invalid_at from the FACT and REFERENCE TIME.
 - If both valid_at and invalid_at are present, invalid_at MUST be later than or equal to valid_at.
 - NEVER return an interval where invalid_at is earlier than valid_at.
@@ -358,7 +367,8 @@ became true (valid_at) and when it stopped being true (invalid_at).
 
 Rules:
 - Resolve relative expressions ("last week", "2 years ago", "yesterday") using each fact's REFERENCE TIME.
-- If the fact is ongoing (present tense), set valid_at to its REFERENCE TIME.
+{_START_RULE}
+- If ongoing without a stated start, set valid_at to its REFERENCE TIME.
 - If a change or end is expressed, set invalid_at to the relevant time.
 - If both valid_at and invalid_at are present, invalid_at MUST be later than or equal to valid_at.
 - If the ordering is uncertain, leave the uncertain temporal bound null.
@@ -418,6 +428,7 @@ Rules:
 - Return exactly one timestamps entry for every EXPECTED_EDGE_ID.
 - Copy every edge_id exactly.
 - NEVER omit, duplicate, or invent an edge_id.
+{_START_RULE}
 - Preserve valid_at and invalid_at values when they remain supported by the corresponding fact.
 - If no temporal bound can be determined for a fact, return that edge_id with both values null.
 - Do not explain the correction.

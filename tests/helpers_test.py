@@ -160,6 +160,7 @@ def mock_embedder():
         else:
             raise ValueError(f'Unsupported input type: {type(input_data)}')
 
+    mock_model.create_batch.side_effect = lambda texts: [mock_embed(text) for text in texts]
     mock_model.create.side_effect = mock_embed
     return mock_model
 

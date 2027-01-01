@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import asyncio
+import json
 import os
 import re
 from collections.abc import Coroutine
@@ -53,6 +54,39 @@ CHUNK_MIN_TOKENS = int(os.getenv('CHUNK_MIN_TOKENS', 1000))
 # Examples that trigger chunking at 0.15: Infrastructure cost data (12mo), bulk data imports, entity-dense JSON
 # Examples that DON'T chunk at 0.15: meeting transcripts, news articles, documentation
 CHUNK_DENSITY_THRESHOLD = float(os.getenv('CHUNK_DENSITY_THRESHOLD', 0.15))
+
+
+# preserve native Neo4j values and explicitly identify only properties requiring JSON storage
+def graph_properties(attributes: dict[str, Any]) -> dict[str, Any]:
+    if 'graphiti_json_fields_v1' in attributes:
+        raise ValueError('Reserved graph property metadata')
+    properties = dict(attributes)
+    encoded = []
+    for key, value in attributes.items():
+        if isinstance(value, list):
+            if not value or (type(value[0]) in (str, bool, int, float)
+                             and all(type(item) is type(value[0]) for item in value)):
+                continue
+        elif not isinstance(value, dict):
+            continue
+        properties[key] = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+        encoded.append(key)
+    if encoded:
+        properties['graphiti_json_fields_v1'] = sorted(encoded)
+    return properties
+
+# never infer JSON from a user's unmarked string or mutate the database record
+def graph_attributes(properties: dict[str, Any]) -> dict[str, Any]:
+    attributes = dict(properties)
+    fields = attributes.pop('graphiti_json_fields_v1', [])
+    if not isinstance(fields, list) or not all(isinstance(field, str) for field in fields):
+        raise ValueError('Invalid structured graph property metadata')
+    for field in fields:
+        value = json.loads(attributes[field])
+        if not isinstance(value, (list, dict)):
+            raise ValueError('Expected a structured graph property')
+        attributes[field] = value
+    return attributes
 
 
 def parse_db_date(input_date: neo4j_time.DateTime | str | None) -> datetime | None:

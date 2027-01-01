@@ -52,12 +52,21 @@ async def test_ordered_frontier_matches_bounded_path_reference(sandbox_neo4j_dri
                                                       episode_created_at_lte=known, evidence_as_of=known)):
             clauses, parameters = edge_search_filter_query_constructor(filters, GraphProvider.NEO4J)
             clauses.append('e.group_id IN $group_ids')
+            # a shortest path is eligible only if the caller can traverse its entire prefix
+            permitted = 'startNode(r).group_id = endNode(r).group_id'
+            permitted += ' AND (type(r)="MENTIONS" OR r.group_id=startNode(r).group_id)'
+            if filters.episode_uuids is not None:
+                permitted += """ AND CASE WHEN type(r)="MENTIONS"
+                    THEN startNode(r).uuid IN $episode_uuids AND startNode(r).created_at <= $episode_created_at_lte
+                    ELSE $visible IN r.episodes END"""
+                parameters['visible'] = public_episode
             for origins in ([public_episode], [f'{group}_a', f'{group}_a', f'{group}_d'], ['missing']):
                 for depth in (1, 2, 3, 5):
                     for limit in (0, 1, 4, 100):
                         expected, _, _ = await driver.execute_query(
                             f'''UNWIND $origins AS identity
                             MATCH path=(origin {{uuid:identity}})-[:RELATES_TO|MENTIONS*1..{depth}]->(:Entity)
+                            WHERE all(r IN relationships(path) WHERE {permitted})
                             UNWIND relationships(path) AS e
                             WITH e, length(path) AS distance
                             WHERE type(e)='RELATES_TO' AND {" AND ".join(clauses)}

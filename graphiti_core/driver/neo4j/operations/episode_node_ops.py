@@ -183,7 +183,7 @@ class Neo4jEpisodeNodeOperations(EpisodeNodeOperations):
         query = (
             """
             MATCH (s:Saga)-[:HAS_EPISODE]->(e:Episodic)
-            WHERE s.name IN $saga_names
+            WHERE s.name IN $saga_names AND e.group_id = s.group_id
             """
             + group_clause
             + """
@@ -263,58 +263,26 @@ class Neo4jEpisodeNodeOperations(EpisodeNodeOperations):
         source: str | None = None,
         saga: str | None = None,
     ) -> list[EpisodicNode]:
-        if saga is not None and group_ids is not None and len(group_ids) > 0:
-            source_clause = 'AND e.source = $source' if source else ''
-            query = (
-                """
-                MATCH (s:Saga {name: $saga_name, group_id: $group_id})-[:HAS_EPISODE]->(e:Episodic)
-                WHERE e.valid_at <= $reference_time
-                """
-                + source_clause
-                + """
-                RETURN
-                """
-                + EPISODIC_NODE_RETURN
-                + """
-                ORDER BY e.valid_at DESC
-                LIMIT $num_episodes
-                """
-            )
-            records, _, _ = await executor.execute_query(
-                query,
-                saga_name=saga,
-                group_id=group_ids[0],
-                reference_time=reference_time,
-                source=source,
-                num_episodes=last_n,
-                routing_='r',
-            )
-        else:
-            source_clause = 'AND e.source = $source' if source else ''
-            group_clause = 'AND e.group_id IN $group_ids' if group_ids else ''
-            query = (
-                """
-                MATCH (e:Episodic)
-                WHERE e.valid_at <= $reference_time
-                """
-                + group_clause
-                + source_clause
-                + """
-                RETURN
-                """
-                + EPISODIC_NODE_RETURN
-                + """
-                ORDER BY e.valid_at DESC
-                LIMIT $num_episodes
-                """
-            )
-            records, _, _ = await executor.execute_query(
-                query,
-                reference_time=reference_time,
-                group_ids=group_ids,
-                source=source,
-                num_episodes=last_n,
-                routing_='r',
-            )
+        if last_n <= 0 or group_ids == []:
+            return []
+        match = 'MATCH (e:Episodic)'
+        conditions = ['e.valid_at <= $reference_time']
+        if saga is not None:
+            match = 'MATCH (s:Saga {name:$saga_name})-[:HAS_EPISODE]->(e:Episodic)'
+            conditions.append('e.group_id = s.group_id')
+        if group_ids is not None:
+            conditions.append('e.group_id IN $group_ids')
+        if source is not None:
+            conditions.append('e.source = $source')
+
+        query = (
+            match + ' WHERE ' + ' AND '.join(conditions)
+            + ' WITH DISTINCT e ORDER BY e.valid_at DESC, e.created_at DESC, e.uuid ASC '
+            + 'LIMIT $num_episodes RETURN ' + EPISODIC_NODE_RETURN
+        ) # query
+        records, _, _ = await executor.execute_query(
+            query, reference_time=reference_time, group_ids=group_ids, source=source,
+            saga_name=saga, num_episodes=last_n, routing_='r',
+        ) # execute_query
 
         return [episodic_node_from_record(r) for r in records]

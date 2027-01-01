@@ -18,9 +18,10 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel
+from pydantic.fields import FieldInfo
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +85,18 @@ def _field_max_length(model: type[BaseModel], field_name: str) -> int | None:
     field_info = model.model_fields.get(field_name)
     if field_info is None:
         return None
-    for meta in getattr(field_info, 'metadata', []) or []:
+    metadata = field_info.metadata
+    annotation = field_info.annotation
+    # a collection's outer constraint counts entries, only item metadata limits characters
+    members = [member for member in get_args(annotation) if member is not type(None)]
+    if len(members) == 1 and get_origin(members[0]) is list:
+        annotation = members[0]
+    if get_origin(annotation) is list or annotation is list:
+        items = get_args(annotation)
+        if not items or get_origin(items[0]) is not Annotated:
+            return None
+        metadata = FieldInfo.from_annotation(items[0]).metadata
+    for meta in metadata:
         explicit = getattr(meta, 'max_length', None)
         if explicit is not None:
             return int(explicit)

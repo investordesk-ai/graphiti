@@ -43,6 +43,7 @@ from graphiti_core.models.nodes.node_db_queries import (
 )
 from graphiti_core.nodes import CommunityNode, EntityNode, EpisodicNode
 from graphiti_core.search.search_filters import (
+    neo4j_node_path_filters,
     SearchFilters,
     edge_search_filter_query_constructor,
     node_search_filter_query_constructor,
@@ -61,11 +62,9 @@ def _build_neo4j_fulltext_query(
     validate_group_ids(group_ids)
 
     group_ids_filter_list = [f'group_id:"{g}"' for g in group_ids] if group_ids is not None else []
-    group_ids_filter = ''
-    for f in group_ids_filter_list:
-        group_ids_filter += f if not group_ids_filter else f' OR {f}'
-
-    group_ids_filter += ' AND ' if group_ids_filter else ''
+    group_ids_filter = ' OR '.join(group_ids_filter_list)
+    if group_ids_filter:
+        group_ids_filter = f'({group_ids_filter}) AND '
 
     lucene_query = lucene_sanitize(query)
     if len(lucene_query.split(' ')) + len(group_ids or '') >= max_query_length:
@@ -207,6 +206,10 @@ class Neo4jSearchOperations(SearchOperations):
             filter_queries.append('origin.group_id IN $group_ids')
             filter_params['group_ids'] = group_ids
 
+        clauses, parameters = neo4j_node_path_filters(search_filter)
+        filter_queries.extend(clauses)
+        filter_params.update(parameters)
+
         filter_query = ''
         if filter_queries:
             filter_query = ' AND ' + (' AND '.join(filter_queries))
@@ -214,11 +217,12 @@ class Neo4jSearchOperations(SearchOperations):
         cypher = (
             f"""
             UNWIND $bfs_origin_node_uuids AS origin_uuid
-            MATCH (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{max_depth}]->(n:Entity)
+            MATCH path = (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{max_depth}]->(n:Entity)
             WHERE n.group_id = origin.group_id
             """
             + filter_query
             + """
+            WITH n, min(length(path)) AS depth ORDER BY depth, n.uuid
             RETURN
             """
             + get_entity_node_return_query(GraphProvider.NEO4J)
@@ -392,29 +396,76 @@ class Neo4jSearchOperations(SearchOperations):
             filter_queries.append('e.group_id IN $group_ids')
             filter_params['group_ids'] = group_ids
 
-        filter_query = ''
-        if filter_queries:
-            filter_query = ' WHERE ' + (' AND '.join(filter_queries))
+        filter_queries.append('n.group_id = e.group_id AND m.group_id = e.group_id')
+        filter_query = ' WHERE ' + ' AND '.join(filter_queries)
 
-        cypher = (
-            f"""
-            UNWIND $bfs_origin_node_uuids AS origin_uuid
-            MATCH path = (origin {{uuid: origin_uuid}})-[:RELATES_TO|MENTIONS*1..{max_depth}]->(:Entity)
-            UNWIND relationships(path) AS rel
-            MATCH (n:Entity)-[e:RELATES_TO {{uuid: rel.uuid}}]-(m:Entity)
+        # candidate type and date filters apply to hits, authorisation applies to every hop
+        evidence = SearchFilters(episode_uuids=search_filter.episode_uuids,
+                                 episode_created_at_lte=search_filter.episode_created_at_lte,
+                                 evidence_as_of=search_filter.evidence_as_of)
+        authorised, parameters = edge_search_filter_query_constructor(evidence, GraphProvider.NEO4J)
+        filter_params.update(parameters)
+        authorised.append('e.group_id = node.group_id')
+        mention = 'node:Episodic'
+        if evidence.episode_uuids is not None:
+            mention += ' AND node.uuid IN $episode_uuids'
+        if evidence.episode_created_at_lte is not None:
+            mention += ' AND node.created_at <= $episode_created_at_lte'
+        bridge = ' AND (CASE WHEN type(e)="MENTIONS" THEN ' + mention
+        bridge += ' ELSE ' + ' AND '.join(authorised) + ' END)'
+        if group_ids is not None:
+            bridge += ' AND node.group_id IN $group_ids'
+
+        if max_depth < 1:
+            raise ValueError('Neo4j edge traversal requires a positive depth')
+
+        # RELATES_TO ends at an Entity. The nearest path containing it is the shortest
+        # prefix to its source followed by that edge. Visit each source at its first depth.
+        query = """
+            MATCH (origin)
+            WHERE origin.uuid IN $bfs_origin_node_uuids
+            WITH collect(origin) AS frontier, [] AS visited, [] AS hits
+        """
+        for depth in range(max_depth):
+            query += (
+                """
+                CALL (frontier, hits) {
+                    UNWIND CASE WHEN size(hits) < $limit THEN frontier ELSE [] END AS n
+                    MATCH (n)-[e:RELATES_TO]->(m:Entity)
+                """
+                + filter_query
+                + """
+                    WITH e, n, m ORDER BY e.uuid ASC LIMIT $limit
+                    RETURN collect({edge: e, source: n, target: m}) AS eligible
+                }
+                WITH frontier, visited + frontier AS visited,
+                     hits + eligible[..($limit - size(hits))] AS hits
+                """
+            ) # query
+            if depth + 1 < max_depth:
+                query += """
+                    CALL (frontier, visited, hits) {
+                        UNWIND CASE WHEN size(hits) < $limit THEN frontier ELSE [] END AS node
+                        MATCH (node)-[e:RELATES_TO|MENTIONS]->(next:Entity)
+                        WHERE NOT next IN visited AND next.group_id = node.group_id
+                        """ + bridge + """
+                        RETURN collect(DISTINCT next) AS next_frontier
+                    }
+                    WITH next_frontier AS frontier, visited, hits
+                """
+
+        query += (
             """
-            + filter_query
-            + """
-            RETURN DISTINCT
+            UNWIND range(0, size(hits) - 1) AS position
+            WITH hits[position] AS hit, position
+            WITH hit.edge AS e, hit.source AS n, hit.target AS m, position
+            RETURN
             """
             + get_entity_edge_return_query(GraphProvider.NEO4J)
-            + """
-            LIMIT $limit
-            """
-        )
-
+            + " ORDER BY position ASC"
+        ) # query
         records, _, _ = await executor.execute_query(
-            cypher,
+            query,
             bfs_origin_node_uuids=origin_uuids,
             depth=max_depth,
             limit=limit,
